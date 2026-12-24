@@ -7,6 +7,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { URL } from 'node:url';
 import { createCodexAdapter } from './codex.mjs';
+import { createCodeBuddyAdapter } from './codebuddy.mjs';
 
 const BRIDGE_HOST = process.env.RAGFLOW_BRIDGE_HOST || '127.0.0.1';
 const BRIDGE_PORT = Number.parseInt(process.env.RAGFLOW_BRIDGE_PORT || '43174', 10);
@@ -311,17 +312,21 @@ async function createSession(provider) {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   if (provider === 'codex') session.adapter = createCodexAdapter(session, sendLine, publish);
+  if (provider === 'codebuddy') session.adapter = createCodeBuddyAdapter(session, sendLine, publish);
   sessions.set(session.id, session);
   const startTimer = setTimeout(() => {
     if (!session.spawned && !session.finished) failSession(session, 'provider start deadline exceeded');
   }, LIMITS.startMs);
   startTimer.unref();
-  session.child.once('spawn', () => {
+  const startProvider = () => {
+    if (session.spawned || session.finished) return;
     session.spawned = true;
     clearTimeout(startTimer);
-    if (provider === 'codex') session.adapter.onSpawn();
-  });
+    session.adapter?.onSpawn();
+  };
+  session.child.once('spawn', startProvider);
   attachProcess(session);
+  queueMicrotask(startProvider);
   publish(session, 'started', { provider });
   session.state = 'running';
   return session;
