@@ -243,8 +243,11 @@ function publish(session, type, data = {}) {
     }, LIMITS.approvalMs);
     pending.timer.unref();
   }
+  if (type === 'protocol_event' || type === 'native_thread_started') return;
+  if (session.finished && type !== 'terminal') return;
   const event = {
-    id: `${session.id}:${++session.sequence}`,
+    id: `${session.id}:${session.sequence + 1}`,
+    sequence: session.sequence + 1,
     type,
     sessionId: session.id,
     generation: session.generation,
@@ -252,14 +255,20 @@ function publish(session, type, data = {}) {
   };
   const encoded = JSON.stringify(event);
   const bytes = Buffer.byteLength(encoded);
-  if (bytes > LIMITS.frameBytes || session.queueBytes + bytes > LIMITS.queueBytes) {
-    if (!session.failing) failSession(session, 'bridge event limit exceeded');
+  if (bytes > LIMITS.frameBytes) {
+    failSession(session, 'bridge event limit exceeded');
     return;
   }
-  session.events.push(event);
+  session.sequence++;
+  const frame = `id: ${event.id}\ndata: ${encoded}\n\n`;
+  session.events.push({ sequence: session.sequence, frame, bytes });
   session.queueBytes += bytes;
+  while (session.queueBytes > LIMITS.queueBytes || session.events.length > 10000) {
+    session.queueBytes -= session.events.shift().bytes;
+  }
   for (const stream of session.streams) {
-    stream.write(`id: ${event.id}\ndata: ${encoded}\n\n`);
+    if (stream.writableLength > LIMITS.queueBytes) stream.destroy();
+    else stream.write(frame);
   }
 }
 
@@ -532,22 +541,28 @@ async function handle(req, res) {
   const session = safeSession(sessionId, res);
   if (!session) return;
   if (req.method === 'GET' && parts[3] === 'events') {
+    const since = Number(url.searchParams.get('since') ?? 0);
+    if (!Number.isSafeInteger(since) || since < 0 || since > session.sequence) {
+      return json(res, 400, { error: 'Invalid event cursor' });
+    }
+    if (since + 1 < session.events[0]?.sequence) {
+      return json(res, 409, { error: 'Event history expired. Start a new session.' });
+    }
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-store',
       connection: 'keep-alive',
     });
-    const since = Number.parseInt(url.searchParams.get('since') || '0', 10) || 0;
+    res.flushHeaders();
     for (const event of session.events) {
-      if (event.id.endsWith(`:${event.id.split(':').pop()}`) && Number(event.id.split(':').pop()) > since) {
-        const encoded = JSON.stringify(event);
-        res.write(`id: ${event.id}\ndata: ${encoded}\n\n`);
-      }
+      if (event.sequence > since) res.write(event.frame);
     }
     if (session.finished) return res.end();
     session.streams.add(res);
     clearTimeout(session.orphanTimer);
+    const heartbeat = setInterval(() => res.write(': keepalive\n\n'), 15_000);
     res.on('close', () => {
+      clearInterval(heartbeat);
       session.streams.delete(res);
       expireDetached(session);
     });
