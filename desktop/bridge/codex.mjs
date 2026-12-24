@@ -37,6 +37,20 @@ export function createCodexAdapter(session, sendLine, publish) {
     request('turn/interrupt', { threadId, turnId: activeTurnId }).catch(() => {});
     return true;
   }
+  let selectedModel;
+  async function listModels(currentModel) {
+    const choices = [];
+    let cursor;
+    do {
+      const page = await request('model/list', { cursor, limit:100 });
+      for (const model of page.data) {
+        if (!model.hidden && model.model) choices.push({value:model.model,label:model.displayName || model.model});
+      }
+      cursor = page.nextCursor;
+    } while (cursor && choices.length < 1000);
+    publish(session, 'models', {choices, currentModel});
+  }
+
   const completedMessages = new Set();
   let ready = false;
   const requests = new Map();
@@ -60,6 +74,7 @@ export function createCodexAdapter(session, sendLine, publish) {
       sandbox: 'workspace-write',
     });
     threadId = result.thread.id;
+    listModels(result.model).catch(()=>publish(session,'models',{choices:[],currentModel:result.model}));
     ready = true;
     session.ready = true;
     publish(session, 'ready', {
@@ -241,13 +256,16 @@ export function createCodexAdapter(session, sendLine, publish) {
       for (const pending of requests.values()) pending.reject(new Error('Harness stopped'));
       requests.clear();
     },
+    async selectModel(model) {
+      selectedModel = model;
+    },
     async input(value) {
       if (!ready || !threadId) throw new Error('Codex session is not ready');
       if (activeTurnId || starting) throw new Error('Turn already active');
       const input = [textInput(value)];
       starting = true;
       try {
-        const result = await request('turn/start', { threadId, input });
+        const result = await request('turn/start', { threadId, input, model:selectedModel });
         if (starting && !activeTurnId) {
           activeTurnId = result.turn.id;
           if (cancelPending) interrupt();

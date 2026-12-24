@@ -17,6 +17,15 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
   let sessionId = null;
   let active = null;
   const requests = new Map();
+  let modelOption;
+  function updateModels({ configOptions, models }) {
+    const option = configOptions?.find(item => item.type === 'select' && (item.category === 'model' || item.id === 'model'));
+    modelOption = option?.id;
+    const choices = option
+      ? option.options.flatMap(group => group.options ?? [group]).map(item=>({value:item.value, label:item.name || item.value}))
+      : (models?.availableModels ?? []).map(item=>({value:item.modelId, label:item.name || item.modelId}));
+    publish(session,'models',{choices, currentModel:option?.currentValue ?? models?.currentModelId});
+  }
 
   function request(method, params) {
     const id = nextId++;
@@ -69,6 +78,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
         request('session/new', { cwd: session.root, mcpServers: session.mcp ? [session.mcp.acp] : [] })
           .then((result) => {
             sessionId = result.sessionId;
+            updateModels(result);
             session.ready = true;
             publish(session, 'ready', {
               provider,
@@ -87,7 +97,9 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
     if (message.method === 'session/update') {
       const update = message.params?.update || {};
       const kind = update.sessionUpdate;
-      if (kind === 'agent_message_chunk') {
+      if (kind === 'config_option_update') {
+        updateModels(update);
+      } else if (kind === 'agent_message_chunk') {
         const content = update.content || {};
         if (content.type === 'text') publish(session, 'assistant_delta', { text: content.text || '', turnId: active });
       } else if (kind === 'tool_call') {
@@ -118,6 +130,15 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
     close() {
       for (const pending of requests.values()) pending.reject(new Error('Harness stopped'));
       requests.clear();
+    },
+    async selectModel(modelId) {
+      if (modelOption) {
+        const result = await request('session/set_config_option', { sessionId, configId: modelOption, value: modelId });
+        updateModels(result);
+        if (session.models.currentModel !== modelId) throw new Error('Model change was not confirmed');
+      } else {
+        await request('session/set_model', {sessionId, modelId});
+      }
     },
     async input(value) {
       if (!initialized || !sessionId) throw new Error(`${provider} session is not ready`);

@@ -212,6 +212,10 @@ function publish(session, type, data = {}) {
   const managedTurn = session.turn;
   if (session.finished && type !== 'terminal') return;
   if (session.stopping && !['terminal', 'error'].includes(type)) return;
+  if (type === 'models') {
+    const choices = data.choices.filter(item => typeof item.value === 'string' && item.value.length && typeof item.label === 'string');
+    data = session.models = {choices,currentModel: typeof data.currentModel === 'string' ? data.currentModel : ''};
+  }
   if (type === 'ready') {
     clearTimeout(session.startTimer);
     session.state = 'ready';
@@ -670,10 +674,30 @@ async function handle(req, res) {
       state: session.state,
     });
   }
+  if (req.method === 'POST' && parts[3] === 'model') {
+    const { model } = await readBody(req);
+    if (!session.ready || session.finished || session.stopping || session.turn || session.selecting) {
+      return json(res,409,{error:'Wait until the session is idle'});
+    }
+    if (!session.models?.choices.some(option=>option.value===model)) return json(res,400,{error:'Model unavailable for this session'});
+    session.selecting = true;
+    const timeout = setTimeout(()=>failSession(session,'Model selection timed out'), LIMITS.startMs);
+    try {
+      await session.adapter.selectModel(model);
+      if (session.stopping || session.finished) throw new Error('Session ended');
+      if (session.models.currentModel !== model) publish(session,'models',{...session.models,currentModel:model});
+      return json(res,200,session.models);
+    } catch {
+      return json(res,409,{error:'The harness did not confirm this model. Check the current selection.'});
+    } finally {
+      clearTimeout(timeout);
+      session.selecting = false;
+    }
+  }
   if (req.method === 'POST' && parts[3] === 'input') {
     try {
       const body = await readBody(req);
-      if (!session.ready || session.finished || session.failing || session.stopping || session.turn) {
+      if (!session.ready || session.finished || session.failing || session.stopping || session.selecting || session.turn) {
         return json(res, 409, { error: 'Session is not idle and ready' });
       }
       if (typeof body.message !== 'string' || !body.message.trim()) throw new Error('Message required');
