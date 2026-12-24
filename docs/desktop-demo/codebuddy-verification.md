@@ -2,7 +2,7 @@
 
 ## Adapter
 
-`desktop/bridge/codebuddy.mjs` launches the user-installed CodeBuddy executable with `--acp`, negotiates ACP v1, creates a session in the bridge-owned working directory, forwards text prompts, maps streamed ACP session updates to bridge events, maps native permission requests to the bridge approval endpoint, and sends ACP cancellation requests. Provider errors are reduced to a bounded message before they reach the UI.
+`desktop/bridge/acp.mjs` launches the user-installed CodeBuddy executable with `--acp`, negotiates ACP v1, creates a session in the bridge-owned working directory, forwards text prompts, maps streamed ACP session updates to bridge events, maps native permission requests to the bridge approval endpoint, and sends ACP cancellation requests. Provider errors are reduced to a bounded message before they reach the UI.
 
 ## Runtime evidence
 

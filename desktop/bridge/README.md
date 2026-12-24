@@ -6,4 +6,4 @@ The bridge requires `RAGFLOW_BRIDGE_BOOTSTRAP_TOKEN` and keeps the resulting per
 
 Provider executable paths are supplied by the operator through `RAGFLOW_BRIDGE_CODEX_BIN`, `RAGFLOW_BRIDGE_CODEBUDDY_BIN` and `RAGFLOW_BRIDGE_DSH_BIN`. Arguments are fixed by the bridge and may be overridden only through the corresponding JSON array environment variables during controlled development.
 
-The bridge creates a fresh session directory, uses a minimal environment, separates protocol stdout from diagnostics stderr and bounds frames, queues, diagnostics and shutdown. Provider-specific protocol adapters and approval registration are added in later phases.
+The bridge creates a fresh session directory, uses a minimal environment, separates protocol stdout from diagnostics stderr and bounds frames, queues, diagnostics and shutdown. Codex app-server and ACP adapters are included for the first demo providers. The bridge emits normalized events and never returns raw provider payloads.

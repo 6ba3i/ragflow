@@ -7,7 +7,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { URL } from 'node:url';
 import { createCodexAdapter } from './codex.mjs';
-import { createCodeBuddyAdapter } from './codebuddy.mjs';
+import { createAcpAdapter } from './acp.mjs';
 
 const BRIDGE_HOST = process.env.RAGFLOW_BRIDGE_HOST || '127.0.0.1';
 const BRIDGE_PORT = Number.parseInt(process.env.RAGFLOW_BRIDGE_PORT || '43174', 10);
@@ -273,6 +273,7 @@ function sessionEnvironment(session) {
     TMPDIR: tmp,
   };
   if (session.provider === 'codex') env.CODEX_HOME = path.join(home, 'codex');
+  if (session.provider === 'dsh') env.DSH_HOME = path.join(home, 'dsh');
   return { env, home, tmp };
 }
 
@@ -303,6 +304,7 @@ async function createSession(provider) {
   await mkdir(home, { recursive: true, mode: 0o700 });
   await mkdir(tmp, { recursive: true, mode: 0o700 });
   if (provider === 'codex') await mkdir(env.CODEX_HOME, { recursive: true, mode: 0o700 });
+  if (provider === 'dsh') await mkdir(env.DSH_HOME, { recursive: true, mode: 0o700 });
   await mkdir(session.root, { recursive: true, mode: 0o700 });
   session.child = spawn(command.executable, command.args, {
     cwd: session.root,
@@ -312,7 +314,9 @@ async function createSession(provider) {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   if (provider === 'codex') session.adapter = createCodexAdapter(session, sendLine, publish);
-  if (provider === 'codebuddy') session.adapter = createCodeBuddyAdapter(session, sendLine, publish);
+  if (provider === 'codebuddy' || provider === 'dsh') {
+    session.adapter = createAcpAdapter(session, sendLine, publish, provider);
+  }
   sessions.set(session.id, session);
   const startTimer = setTimeout(() => {
     if (!session.spawned && !session.finished) failSession(session, 'provider start deadline exceeded');

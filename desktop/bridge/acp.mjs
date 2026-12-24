@@ -1,16 +1,16 @@
 function safeError(message) {
   return {
-    message: typeof message === 'string' ? message.slice(0, 500) : 'CodeBuddy provider error',
+    message: typeof message === 'string' ? message.slice(0, 500) : 'ACP provider error',
   };
 }
 
-function textPrompt(value) {
+function textPrompt(value, provider) {
   if (typeof value === 'string') return [{ type: 'text', text: value }];
   if (value && typeof value.text === 'string') return [{ type: 'text', text: value.text }];
-  throw new Error('CodeBuddy input must contain text');
+  throw new Error(`${provider} input must contain text`);
 }
 
-export function createCodeBuddyAdapter(session, sendLine, publish) {
+export function createAcpAdapter(session, sendLine, publish, provider = session.provider) {
   let nextId = 1;
   let initialized = false;
   let sessionId = null;
@@ -76,7 +76,7 @@ export function createCodeBuddyAdapter(session, sendLine, publish) {
             sessionId = result.sessionId;
             session.ready = true;
             publish(session, 'ready', {
-              provider: 'codebuddy',
+              provider,
               nativeSessionId: sessionId,
               capabilities: { streaming: true, approval: true, cancellation: true, resume: true },
             });
@@ -121,9 +121,9 @@ export function createCodeBuddyAdapter(session, sendLine, publish) {
     },
     handle,
     async input(value) {
-      if (!initialized || !sessionId) throw new Error('CodeBuddy session is not ready');
+      if (!initialized || !sessionId) throw new Error(`${provider} session is not ready`);
       active = true;
-      await request('session/prompt', { sessionId, prompt: textPrompt(value) });
+      await request('session/prompt', { sessionId, prompt: textPrompt(value, provider) });
       active = false;
       publish(session, 'turn_completed', { status: 'end_turn' });
     },

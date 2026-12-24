@@ -19,9 +19,9 @@ This map records the read-only contracts used by the demo before runtime integra
 
 ## API and UI boundary
 
-- Vite proxies `/api` and `/v1` to `http://127.0.0.1:9380/` and admin traffic to `http://127.0.0.1:9381/`.
+- Vite proxies `/api` and `/v1` to `http://127.0.0.1:9380/` and admin traffic to `http://127.0.0.1:9381/`, with environment overrides used by the isolated verification harness.
 - The embedded UI can be skipped when the Go process receives no `--ui` flag. This enables a browser-first Vite workflow during development.
-- The Desktop API currently constructs its listener from `:%d`. Actual binding and authentication must pass independent phase-3 checks before feature use or provider launch.
+- The Desktop API binds to `127.0.0.1:%d`. The isolated API and proxy verification recorded direct and proxied status responses plus a 401 for invalid authentication.
 - Desktop authentication can create a local workspace identity when no Authorization header is supplied. The demo must not rely on that behavior as bridge authentication.
 - The bridge is a separate local process with its own authenticated capability boundary.
 
@@ -39,10 +39,10 @@ This map records the read-only contracts used by the demo before runtime integra
 |---|---|---|---|
 | Codex | Codex app-server | Existing investigation recorded Codex 0.180.0 initialize and EOF only | Live turns unverified |
 | CodeBuddy/WorkBuddy | Explicit `codebuddy --acp` | `/home/idriss/.nvm/versions/node/v24.13.0/bin/codebuddy`, version 2.191.6. WorkBuddy also installs a bundled CLI version 2.176.0 | Live turns unverified |
-| DSH | `dsh --profile acp` | `/home/idriss/.nvm/versions/node/v24.13.0/bin/dsh`, version 0.3.0-rc.5 | Blocked because Node 24.13.0 does not satisfy `^24.22.3 || >=26.13.1` |
+| DSH | `dsh --profile acp` | `/home/idriss/.nvm/versions/node/v24.13.0/bin/dsh`, version 0.3.0-rc.5 | ACP initialize and isolated session creation verified. Installed Node 24.13.0 is below the package engine declaration `^24.22.3 || >=26.13.1`, so upgrade behavior remains a compatibility risk |
 
 The demo will launch only an explicitly selected executable with fixed adapter arguments, an explicit working directory, an allowlisted environment and isolated profiles. It will not inspect personal provider profiles or modify native configuration.
 
 ## Phase gate
 
-This document is documentation-only. No application, API, bridge or provider was launched for this map. The next phase may run one isolated API/Vite verification only to test Desktop API binding and authentication independently. Provider launch remains blocked until both checks pass and the bridge phase has passed its own listener and capability checks.
+This document records source and runtime findings. The API, bridge, CodeBuddy ACP and DSH ACP probes used isolated temporary roots. Codex and CodeBuddy authenticated turns, DSH authenticated turns, resume, approval and cancellation remain separate verification gates.
