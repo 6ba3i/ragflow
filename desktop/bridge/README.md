@@ -1,31 +1,46 @@
 # RAGFlow Desktop harness bridge
 
-This dependency-free Node process is the local process boundary for user-installed harnesses. It does not contain or distribute a harness runtime.
+The browser preview connects to a local Node bridge. Each chat starts a user-installed executable with its own native sign-in. The bridge uses Codex App Server for Codex and ACP for CodeBuddy and DeepSeek Harness. An available executable does not guarantee a working sign-in or model.
 
-The bridge listens on loopback by default. Run `node desktop/bridge/server.mjs` from the checkout root for a local demo. The UI uses the browser hostname on port 43174 unless you set `VITE_BRIDGE_URL` when starting or building the UI.
+## Local preview
 
-## LAN demo on Linux
+Use the project's Node version and existing web dependencies. Configure absolute executable paths in the launching environment using `RAGFLOW_BRIDGE_CODEX_BIN`, `RAGFLOW_BRIDGE_CODEBUDDY_BIN` and `RAGFLOW_BRIDGE_DSH_BIN`. Their default arguments are `app-server`, `--acp` and `--profile acp` respectively. The corresponding `_ARGS` variables accept JSON arrays. Leave unwanted providers unset.
 
-Use a trusted network. The demo uses plain HTTP. With the provider paths configured, start the bridge in the desktop user's graphical session.
-
-```sh
-unset RAGFLOW_BRIDGE_ALLOWED_HOSTS RAGFLOW_BRIDGE_ALLOWED_ORIGINS
-RAGFLOW_BRIDGE_HOST=0.0.0.0 node desktop/bridge/server.mjs
-```
-
-In another terminal, from the checkout root, build and serve the desktop UI.
+From the checkout root, start the bridge in one terminal.
 
 ```sh
-cd web
-VITE_BRIDGE_URL='' npm run build:desktop
-cd dist-desktop
-../node_modules/.bin/vite preview --host 0.0.0.0 --port 15173 --strictPort --outDir .
+node desktop/bridge/server.mjs
 ```
 
-Open `http://<desktop-ip>:15173/harness-demo` from the other device. The browser contacts `http://<desktop-ip>:43174` directly. Both ports must be reachable. For a remote connection, approve the device on the desktop within 30 seconds. This uses the installed `/usr/bin/zenity`. Choose **Harnesses → Reconnect** to retry. The check reads the configured provider list without sending prompts.
+Build the desktop frontend and serve it in another terminal.
 
-With `0.0.0.0`, the bridge checks that the request Host matches the receiving interface and the browser origin uses the same address on port 15173. Explicit comma-separated `RAGFLOW_BRIDGE_ALLOWED_HOSTS` and `RAGFLOW_BRIDGE_ALLOWED_ORIGINS` override their respective checks. Restart the bridge to apply changes or revoke current access.
+```sh
+(cd web && VITE_BRIDGE_URL='' npm run build:desktop)
+node desktop/bridge/preview.mjs
+```
 
-Provider executable paths are supplied by the operator through `RAGFLOW_BRIDGE_CODEX_BIN`, `RAGFLOW_BRIDGE_CODEBUDDY_BIN` and `RAGFLOW_BRIDGE_DSH_BIN`. Arguments are fixed by the bridge and may be overridden only through the corresponding JSON array environment variables during controlled development.
+Open [the local workspace](http://127.0.0.1:15173/harness-demo). The UI and bridge must be upgraded together. The UI uses the browser hostname and port 43174 unless built with `VITE_BRIDGE_URL`. The preview accepts `RAGFLOW_PREVIEW_DIST`, `RAGFLOW_PREVIEW_HOST` and `RAGFLOW_PREVIEW_PORT`. The bridge accepts `RAGFLOW_BRIDGE_HOST` and `RAGFLOW_BRIDGE_PORT`. Both bind to loopback by default.
 
-The bridge creates a fresh session directory for temporary files, preserves the launching user's native home and selected provider configuration variables, separates protocol stdout from diagnostics stderr and bounds frames, queues, diagnostics and shutdown. It never copies or parses provider credentials. Codex app-server and ACP adapters are included for the first demo providers. The bridge emits normalized events and never returns raw provider payloads.
+Run the existing Go desktop API separately for Knowledge and Models. The preview proxies local product requests under `/api` and `/v1` to loopback port 19380. Use the same `RAGFLOW_DESKTOP_API_PORT` for preview and bridge if the API runs elsewhere on loopback. The server edition has a different authentication model.
+
+## Chats and storage
+
+- A chat uses a fresh working directory. The native process runs as the desktop user with its usual home and provider-specific environment. A separate working directory does not isolate filesystem access. Stop a turn with **Cancel** or terminate the process with **End chat**. Switching providers ends the previous chat.
+- The browser retries interrupted streams using an event cursor. The bridge keeps up to 10,000 events or 8 MiB per chat and stops disconnected processes after 60 seconds. Reloading discards the browser's in-memory connection. The bridge allows 32 sessions including recently finished sessions retained for replay.
+- Native requests expire after ten minutes. Only supported one-time actions, turn-scoped permissions and non-secret questions are available. Review what the harness asks to do before accepting.
+- The data directory defaults to `$XDG_DATA_HOME/ragflow-desktop-harness`, falling back to `~/.local/share/ragflow-desktop-harness`. Set `RAGFLOW_BRIDGE_HOME` to override it. The previous temporary directory is left untouched. To reuse it explicitly, select the former `$TMPDIR/ragflow-desktop-harness` directory as the bridge home after checking ownership and permissions. Use one bridge per data directory.
+- Local chat saving is opt-in per session. Saved chats contain user and assistant text plus provenance, up to 512 messages or 1 MiB of text. Text may contain private data. The bridge writes snapshots after turns and at orderly end of chat. **Saved chats** opens read-only history. Native processes and context are not resumed. The harness may maintain its own history.
+- **Copy transcript to Memory** writes the saved conversation as Markdown with source references. Manual edits protect the page from automatic replacement. Memory uses Markdown files, revision checks and snapshot history. Search returns matching lines with citations. External editors do not share the bridge write lock. Reload to reconcile changes before saving.
+- The bridge keeps saved chats, revisions and nonempty run directories until the owner removes them. Keep this directory private. The bridge removes each run's temporary subdirectory on exit.
+
+## Session context
+
+The local desktop owner can select saved Memory pages and enter Knowledge dataset IDs in **MCP**. Inspect the next chat's selection under **Harnesses**. The selection clears on session creation. The new chat can read the current contents of selected pages and search selected datasets until it ends. Retrieved data may be sent to the harness model. Knowledge retrieval can invoke configured embedding services.
+
+The bridge supplies a session-specific stdio MCP server to the native session. Its loopback endpoint uses a separate session credential. No global harness settings are edited. MCP scope only limits the tools supplied by this bridge. A harness can have its own tools, permissions and MCP servers. Native discovery and execution depend on the installed provider.
+
+## Trusted LAN demo on Linux
+
+Use plain HTTP only on a trusted network. Start the bridge from the graphical session with `RAGFLOW_BRIDGE_HOST=0.0.0.0` and the preview with `RAGFLOW_PREVIEW_HOST=0.0.0.0`. Open `http://<desktop-ip>:15173/harness-demo`. Both ports must be reachable. With the default LAN settings, Host must match the receiving interface and Origin must use the same address on port 15173. Comma-separated `RAGFLOW_BRIDGE_ALLOWED_HOSTS` and `RAGFLOW_BRIDGE_ALLOWED_ORIGINS` override the respective checks.
+
+Zenity asks the desktop user to approve a remote browser within 30 seconds. Approval lets that browser run signed-in harnesses and respond to native requests. Access expires after eight hours. On the loopback desktop page, use **Harnesses** to view and revoke remote browsers. Revocation ends that browser's sessions. Memory, saved chat history, context selection and product API access require loopback. These controls do not sandbox the native process. Do not expose the preview or bridge to the internet.
