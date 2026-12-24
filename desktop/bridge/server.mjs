@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, rename, writeFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -215,6 +215,10 @@ async function writeMemory(content) {
 }
 
 function publish(session, type, data = {}) {
+  if (type === 'ready') {
+    clearTimeout(session.startTimer);
+    session.state = 'ready';
+  }
   if (type === 'turn_completed' || type === 'terminal') {
     clearTimeout(session.cancelTimer);
     session.cancelTimer = null;
@@ -280,6 +284,11 @@ function finishSession(session, reason, code = null, signal = null) {
   if (session.finished) return;
   if (session.cancelTimer) clearTimeout(session.cancelTimer);
   session.finished = true;
+  clearTimeout(session.startTimer);
+  clearTimeout(session.orphanTimer);
+  session.adapter.close();
+  rm(session.root, { recursive: true, force: true }).catch(() => process.stderr.write('Could not clean run directory\n'));
+  setTimeout(() => sessions.delete(session.id), 60_000).unref();
   session.state = reason === 'completed' ? 'completed' : 'failed';
   publish(session, 'terminal', { reason, code, signal });
   for (const stream of session.streams) stream.end();
@@ -298,15 +307,16 @@ function failSession(session, reason) {
 function attachProcess(session) {
   const { child } = session;
   let stdoutBuffer = Buffer.alloc(0);
+  child.stdin.on('error', () => failSession(session, 'provider input closed'));
   child.stdout.on('data', (chunk) => {
+    if (session.finished || session.failing) return;
     stdoutBuffer = Buffer.concat([stdoutBuffer, chunk]);
-    if (stdoutBuffer.length > LIMITS.frameBytes) {
-      failSession(session, 'protocol frame limit exceeded');
-      return;
-    }
     while (true) {
       const newline = stdoutBuffer.indexOf(0x0a);
-      if (newline < 0) break;
+      if (newline < 0) {
+        if (stdoutBuffer.length > LIMITS.frameBytes) failSession(session, 'protocol frame limit exceeded');
+        break;
+      }
       const line = stdoutBuffer.subarray(0, newline);
       stdoutBuffer = stdoutBuffer.subarray(newline + 1);
       if (line.length > LIMITS.frameBytes) {
@@ -329,7 +339,7 @@ function attachProcess(session) {
     if (session.stderrBytes > LIMITS.stderrBytes) failSession(session, 'diagnostic limit exceeded');
   });
   child.once('error', () => failSession(session, 'provider process failed to start'));
-  child.once('exit', (code, signal) => finishSession(session, code === 0 ? 'completed' : 'failed', code, signal));
+  child.once('close', (code, signal) => finishSession(session, code === 0 ? 'completed' : 'failed', code, signal));
 }
 
 function sessionEnvironment(session) {
@@ -343,26 +353,39 @@ function sessionEnvironment(session) {
     HOME: process.env.HOME || os.homedir(),
     TMPDIR: tmp,
   };
-  for (const name of [
-    'CODEX_HOME',
-    'DSH_HOME',
-    'DSH_AGENTS_HOME',
-    'CODEBUDDY_CONFIG_DIR',
-    'CODEBUDDY_AUTH_FILE_PATH',
-    'DEEPSEEK_API_KEY',
-    'OPENAI_API_KEY',
-    'ANTHROPIC_API_KEY',
-    'CODEBUDDY_API_KEY',
-  ]) {
+  const variables = {
+    codex: ['CODEX_HOME', 'OPENAI_API_KEY'],
+    codebuddy: ['CODEBUDDY_CONFIG_DIR', 'CODEBUDDY_AUTH_FILE_PATH', 'CODEBUDDY_API_KEY'],
+    dsh: ['DSH_HOME', 'DSH_AGENTS_HOME', 'DEEPSEEK_API_KEY'],
+  };
+  for (const name of variables[session.provider]) {
     if (process.env[name]) env[name] = process.env[name];
   }
   return { env, tmp };
 }
 
+async function available(command) {
+  try {
+    if (!path.isAbsolute(command.executable)) return false;
+    await access(command.executable, 1);
+    return (await stat(command.executable)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function expireDetached(session) {
+  clearTimeout(session.orphanTimer);
+  if (!session.finished && !session.streams.size) {
+    session.orphanTimer = setTimeout(() => stopSession(session), 60_000);
+    session.orphanTimer.unref();
+  }
+}
+
 async function createSession(provider) {
   if (!PROVIDERS.includes(provider)) throw new Error('unsupported provider');
   const command = commands[provider];
-  if (!command.executable) throw new Error('provider executable is not configured');
+  if (!await available(command)) throw new Error('Configure an executable absolute path for this provider');
   const session = {
     id: opaqueId('session'),
     provider,
@@ -377,14 +400,17 @@ async function createSession(provider) {
     stderrBytes: 0,
     finished: false,
     failing: false,
-    spawned: false,
+    turn: null,
     ready: false,
     cancelTimer: null,
     child: null,
   };
   const { env, tmp } = sessionEnvironment(session);
   await mkdir(tmp, { recursive: true, mode: 0o700 });
-  await mkdir(session.root, { recursive: true, mode: 0o700 });
+  if (stopping || sessions.size >= 32) {
+    await rm(session.root, { recursive: true, force: true });
+    throw new Error("Session limit reached or service stopping");
+  }
   session.child = spawn(command.executable, command.args, {
     cwd: session.root,
     env,
@@ -397,21 +423,18 @@ async function createSession(provider) {
     session.adapter = createAcpAdapter(session, sendLine, publish, provider);
   }
   sessions.set(session.id, session);
-  const startTimer = setTimeout(() => {
-    if (!session.spawned && !session.finished) failSession(session, 'provider start deadline exceeded');
+  session.startTimer = setTimeout(() => {
+    if (!session.ready && !session.finished) failSession(session, 'provider readiness deadline exceeded');
   }, LIMITS.startMs);
-  startTimer.unref();
-  const startProvider = () => {
-    if (session.spawned || session.finished) return;
-    session.spawned = true;
-    clearTimeout(startTimer);
-    session.adapter?.onSpawn();
-  };
-  session.child.once('spawn', startProvider);
+  session.startTimer.unref();
+  session.child.once('spawn', () => {
+    if (session.finished || session.failing) return;
+    try { session.adapter.onSpawn(); }
+    catch { failSession(session, 'provider initialization failed'); }
+  });
   attachProcess(session);
-  queueMicrotask(startProvider);
+  expireDetached(session);
   publish(session, 'started', { provider });
-  session.state = 'running';
   return session;
 }
 
@@ -436,7 +459,10 @@ function cancelSession(session) {
 }
 
 function stopSession(session) {
-  if (session.finished) return;
+  if (session.finished || session.stopping) return;
+  session.stopping = true;
+  session.ready = false;
+  clearTimeout(session.orphanTimer);
   terminateProcess(session, 'SIGTERM');
   setTimeout(() => terminateProcess(session, 'SIGKILL'), LIMITS.shutdownMs).unref();
 }
@@ -461,10 +487,11 @@ async function handle(req, res) {
   if (parts[0] !== 'v1' || !requireCapability(req, res)) return;
   if (req.method === 'GET' && url.pathname === '/v1/providers') {
     return json(res, 200, {
-      providers: PROVIDERS.map((provider) => ({
+      providers: await Promise.all(PROVIDERS.map(async (provider) => ({
         provider,
         configured: Boolean(commands[provider].executable),
-      })),
+        available: await available(commands[provider]),
+      }))),
     });
   }
   if (req.method === 'GET' && url.pathname === '/v1/memory') {
@@ -519,7 +546,11 @@ async function handle(req, res) {
     }
     if (session.finished) return res.end();
     session.streams.add(res);
-    res.on('close', () => session.streams.delete(res));
+    clearTimeout(session.orphanTimer);
+    res.on('close', () => {
+      session.streams.delete(res);
+      expireDetached(session);
+    });
     return;
   }
   if (req.method === 'GET' && parts.length === 3) {

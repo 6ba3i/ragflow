@@ -114,6 +114,10 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       }).catch(() => {});
     },
     handle,
+    close() {
+      for (const pending of requests.values()) pending.reject(new Error('Harness stopped'));
+      requests.clear();
+    },
     async input(value) {
       if (!initialized || !sessionId) throw new Error(`${provider} session is not ready`);
       if (active) throw new Error('Turn already active');

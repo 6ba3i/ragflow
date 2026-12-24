@@ -222,6 +222,10 @@ export function createCodexAdapter(session, sendLine, publish) {
       }).catch((error) => publish(session, 'error', { error: error.message }));
     },
     handle,
+    close() {
+      for (const pending of requests.values()) pending.reject(new Error('Harness stopped'));
+      requests.clear();
+    },
     async input(value) {
       if (!ready || !threadId) throw new Error('Codex session is not ready');
       if (activeTurnId || starting) throw new Error('Turn already active');
