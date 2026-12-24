@@ -44,6 +44,7 @@ export enum Routes {
   Search = '/search',
   SearchShare = '/search/share',
   Chats = '/chats',
+  HarnessDemo = '/harness-demo',
   Chat = '/chat',
 
   Skills = '/files/skills',

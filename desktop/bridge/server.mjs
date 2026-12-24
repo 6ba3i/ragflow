@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { URL } from 'node:url';
+import { createCodexAdapter } from './codex.mjs';
 
 const BRIDGE_HOST = process.env.RAGFLOW_BRIDGE_HOST || '127.0.0.1';
 const BRIDGE_PORT = Number.parseInt(process.env.RAGFLOW_BRIDGE_PORT || '43174', 10);
@@ -87,6 +88,16 @@ function json(res, status, payload) {
     'content-length': Buffer.byteLength(body),
   });
   res.end(body);
+}
+
+function applyCors(req, res) {
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader('access-control-allow-origin', origin);
+    res.setHeader('vary', 'Origin');
+    res.setHeader('access-control-allow-headers', 'Authorization, Content-Type, X-RagFlow-Bridge-Bootstrap');
+    res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS');
+  }
 }
 
 function noContent(res, status = 204) {
@@ -195,6 +206,7 @@ function terminateProcess(session, signal) {
 
 function finishSession(session, reason, code = null, signal = null) {
   if (session.finished) return;
+  if (session.cancelTimer) clearTimeout(session.cancelTimer);
   session.finished = true;
   session.state = reason === 'completed' ? 'completed' : 'failed';
   publish(session, 'terminal', { reason, code, signal });
@@ -232,7 +244,8 @@ function attachProcess(session) {
       try {
         const text = new TextDecoder('utf-8', { fatal: true }).decode(line).trim();
         if (!text) continue;
-        publish(session, 'protocol', { data: JSON.parse(text) });
+        const message = JSON.parse(text);
+        if (!session.adapter?.handle(message)) publish(session, 'protocol_event', { method: message.method || 'unknown' });
       } catch {
         failSession(session, 'malformed protocol event');
         return;
@@ -281,11 +294,14 @@ async function createSession(provider) {
     finished: false,
     failing: false,
     spawned: false,
+    ready: false,
+    cancelTimer: null,
     child: null,
   };
   const { env, home, tmp } = sessionEnvironment(session);
   await mkdir(home, { recursive: true, mode: 0o700 });
   await mkdir(tmp, { recursive: true, mode: 0o700 });
+  if (provider === 'codex') await mkdir(env.CODEX_HOME, { recursive: true, mode: 0o700 });
   await mkdir(session.root, { recursive: true, mode: 0o700 });
   session.child = spawn(command.executable, command.args, {
     cwd: session.root,
@@ -294,6 +310,7 @@ async function createSession(provider) {
     detached: process.platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
   });
+  if (provider === 'codex') session.adapter = createCodexAdapter(session, sendLine, publish);
   sessions.set(session.id, session);
   const startTimer = setTimeout(() => {
     if (!session.spawned && !session.finished) failSession(session, 'provider start deadline exceeded');
@@ -302,6 +319,7 @@ async function createSession(provider) {
   session.child.once('spawn', () => {
     session.spawned = true;
     clearTimeout(startTimer);
+    if (provider === 'codex') session.adapter.onSpawn();
   });
   attachProcess(session);
   publish(session, 'started', { provider });
@@ -318,19 +336,34 @@ function sendLine(session, payload) {
   session.child.stdin.write(line);
 }
 
-function cancelSession(session) {
+function cancelSession(session, { terminate = false } = {}) {
   if (session.finished) return;
   publish(session, 'cancel_requested');
+  if (!terminate && session.adapter?.cancel()) {
+    session.cancelTimer = setTimeout(() => {
+      if (!session.finished && session.adapter?.activeTurnId) failSession(session, 'cancellation deadline exceeded');
+    }, LIMITS.cancelMs);
+    session.cancelTimer.unref();
+    return;
+  }
   terminateProcess(session, 'SIGINT');
   setTimeout(() => {
     if (!session.finished) terminateProcess(session, 'SIGTERM');
   }, LIMITS.cancelMs).unref();
 }
 
+function stopSession(session) {
+  cancelSession(session, { terminate: true });
+}
+
 async function handle(req, res) {
+  applyCors(req, res);
   const url = new URL(req.url, `http://${req.headers.host || `${BRIDGE_HOST}:${BRIDGE_PORT}`}`);
   const parts = url.pathname.split('/').filter(Boolean);
-  if (req.method === 'OPTIONS') return noContent(res);
+  if (req.method === 'OPTIONS') {
+    if (!requireBoundary(req, res)) return;
+    return noContent(res);
+  }
   if (req.method === 'GET' && url.pathname === '/health') {
     return json(res, 200, { ok: true, service: 'ragflow-desktop-harness-bridge' });
   }
@@ -394,7 +427,8 @@ async function handle(req, res) {
   if (req.method === 'POST' && parts[3] === 'input') {
     try {
       const body = await readBody(req);
-      sendLine(session, body.message ?? body);
+      if (session.adapter?.input) await session.adapter.input(body.message ?? body);
+      else sendLine(session, body.message ?? body);
       return noContent(res);
     } catch (error) {
       return json(res, 400, { error: error.message });
@@ -408,7 +442,9 @@ async function handle(req, res) {
     try {
       const body = await readBody(req);
       if (typeof body.requestId !== 'string' || typeof body.decision !== 'boolean') {
-        return json(res, 400, { error: 'invalid approval decision' });
+        if (typeof body.requestId !== 'string' || typeof body.decision !== 'string') {
+          return json(res, 400, { error: 'invalid approval decision' });
+        }
       }
       const pending = session.pendingApprovals.get(body.requestId);
       if (!pending || pending.generation !== session.generation || pending.used) {
@@ -416,14 +452,37 @@ async function handle(req, res) {
       }
       pending.used = true;
       session.pendingApprovals.delete(body.requestId);
-      publish(session, 'approval_decision', { requestId: body.requestId, decision: body.decision });
+      const decision = typeof body.decision === 'boolean'
+        ? (body.decision ? 'accept' : 'decline')
+        : body.decision;
+      if (pending.respond) pending.respond(decision);
+      publish(session, 'approval_decision', { requestId: body.requestId, decision });
+      return noContent(res);
+    } catch (error) {
+      return json(res, 400, { error: error.message });
+    }
+  }
+  if (req.method === 'POST' && parts[3] === 'user-input') {
+    try {
+      const body = await readBody(req);
+      if (typeof body.requestId !== 'string' || !Array.isArray(body.answers)) {
+        return json(res, 400, { error: 'invalid user input response' });
+      }
+      const pending = session.pendingApprovals.get(body.requestId);
+      if (!pending || pending.kind !== 'user_input' || pending.generation !== session.generation || pending.used) {
+        return json(res, 409, { error: 'user input request is stale or unknown' });
+      }
+      pending.used = true;
+      session.pendingApprovals.delete(body.requestId);
+      if (pending.respond) pending.respond(body.answers);
+      publish(session, 'user_input_response', { requestId: body.requestId });
       return noContent(res);
     } catch (error) {
       return json(res, 400, { error: error.message });
     }
   }
   if (req.method === 'DELETE' && parts.length === 3) {
-    cancelSession(session);
+    stopSession(session);
     sessions.delete(session.id);
     return noContent(res);
   }

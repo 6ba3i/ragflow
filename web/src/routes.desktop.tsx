@@ -139,6 +139,10 @@ const routeConfigOptions = [
         Component: () => import('@/layouts/nav-group-layout'),
         children: [
           {
+            path: Routes.HarnessDemo,
+            Component: () => import('@/pages/harness-demo'),
+          },
+          {
             path: Routes.Chats,
             Component: () => import('@/pages/next-chats'),
           },
