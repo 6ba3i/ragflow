@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from 'react';
 import dayjs from 'dayjs';
+import SavedChats from './saved-chats';
 import MemoryWorkspace from './memory';
 import {
   Bot,
@@ -45,7 +46,7 @@ type BridgeEvent = NativeRequestEvent & {
   tool?: string;
 };
 
-type View = 'home' | 'harnesses' | 'memory' | 'mcp' | 'models';
+type View = 'history' | 'home' | 'harnesses' | 'memory' | 'mcp' | 'models';
 
 const bridgeUrl =
   import.meta.env.VITE_BRIDGE_URL || `http://${window.location.hostname}:43174`;
@@ -469,7 +470,10 @@ export default function HarnessDemo() {
         if (event.type === 'turn_completed' || event.type === 'terminal')
           setTurnActive(false);
         setEvents((current) => appendEvent(current, event));
-        if (event.type === 'terminal') return;
+        if (event.type === 'terminal') {
+          setSession(undefined);
+          return;
+        }
       }
     }
   }
@@ -595,7 +599,16 @@ export default function HarnessDemo() {
               <div className="application-shell">
                 <aside className="convo-list">
                   <div className="convo-head">
-                    <span>Harness chats</span>
+                    {bridge?.local ? (
+                      <button
+                        className="btn ghost sm"
+                        onClick={() => setView('history')}
+                      >
+                        Saved chats
+                      </button>
+                    ) : (
+                      <span>Harness chats</span>
+                    )}
                     <button
                       className="btn ghost sm"
                       disabled={busy}
@@ -605,12 +618,17 @@ export default function HarnessDemo() {
                     </button>
                   </div>
                   <div className="convo-scroll">
-                    <button className="convo-item active">
+                    <button
+                      className="convo-item active"
+                      onClick={() => setView('harnesses')}
+                    >
                       <span className="harness-logo sm tone-blue">
                         {providerInitials[selectedProvider]}
                       </span>
                       <span className="convo-body">
-                        <span className="convo-title">New harness session</span>
+                        <span className="convo-title">
+                          {sessionId ? 'Current chat' : 'New harness session'}
+                        </span>
                         <span className="convo-snippet">
                           {providerLabels[selectedProvider]}
                         </span>
@@ -1105,6 +1123,13 @@ export default function HarnessDemo() {
             </section>
           )}
 
+          {view === 'history' && bridge?.local && (
+            <SavedChats
+              request={bridgeRequest}
+              onBack={() => setView('home')}
+              onCompiled={() => setMemoryRefresh((n) => n + 1)}
+            />
+          )}
           {memoryVisited && (
             <div style={{ display: view === 'memory' ? 'contents' : 'none' }}>
               {bridge && !bridge.local ? (
@@ -1116,6 +1141,7 @@ export default function HarnessDemo() {
                   connected={!!bridge?.local}
                   local={!!bridge?.local}
                   request={bridgeRequest}
+                  refresh={memoryRefresh}
                   selected={memoryIds}
                   onSelect={setMemoryIds}
                   onBack={() => setView('home')}

@@ -44,6 +44,7 @@ type Props = {
   request: <T>(path: string, init?: RequestInit) => Promise<T>;
   connected: boolean;
   onBack: () => void;
+  refresh: number;
   selected: string[];
   onSelect: (ids: string[]) => void;
   local: boolean;
@@ -54,6 +55,7 @@ export default function MemoryWorkspace({
   connected,
   onBack,
   selected,
+  refresh,
   onSelect,
   local,
 }: Props) {
@@ -109,7 +111,7 @@ export default function MemoryWorkspace({
   useEffect(() => {
     if (!connected) attemptedPage.current = '';
     if (connected) void run(refreshPages);
-  }, [connected, run, refreshPages]);
+  }, [connected, run, refreshPages, refresh]);
 
   useEffect(() => {
     if (
