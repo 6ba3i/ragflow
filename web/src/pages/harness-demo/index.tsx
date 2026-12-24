@@ -7,7 +7,14 @@ import {
   type ReactNode,
 } from 'react';
 import dayjs from 'dayjs';
-import SavedChats from './saved-chats';
+import SavedChats, { type Entry } from './saved-chats';
+import {
+  Dialog,
+  DialogContent,
+  DialogTitle,
+  DialogDescription,
+} from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
 import MemoryWorkspace from './memory';
 import {
   Bot,
@@ -46,7 +53,7 @@ type BridgeEvent = NativeRequestEvent & {
   tool?: string;
 };
 
-type View = 'history' | 'home' | 'harnesses' | 'memory' | 'mcp' | 'models';
+type View = 'home' | 'harnesses' | 'memory' | 'mcp' | 'models';
 
 const bridgeUrl =
   import.meta.env.VITE_BRIDGE_URL || `http://${window.location.hostname}:43174`;
@@ -232,7 +239,12 @@ export default function HarnessDemo() {
   const [memoryIds, setMemoryIds] = useState<string[]>([]);
   const [datasetText, setDatasetText] = useState('');
   const datasetIds = [...new Set(datasetText.split(/[,\s]+/).filter(Boolean))];
-  const [saveChat, setSaveChat] = useState(false);
+  const [saveChat, setSaveChat] = useState(true);
+  const [choosing, setChoosing] = useState(false);
+  const [history, setHistory] = useState<Entry[]>();
+  const [historyError, setHistoryError] = useState('');
+  const [historyId, setHistoryId] = useState('');
+  const [historyVersion, setHistoryVersion] = useState(0);
   const [memoryRefresh, setMemoryRefresh] = useState(0);
   const [memoryVisited, setMemoryVisited] = useState(false);
 
@@ -280,6 +292,31 @@ export default function HarnessDemo() {
       setConnectionError('Could not revoke device. Reconnect to refresh.');
     }
   }
+
+  useEffect(() => {
+    if (!bridge?.local) return;
+    const ctrl = new AbortController();
+    setHistoryError('');
+    bridgeRequest<{ chats: Entry[] }>('/v1/chats', { signal: ctrl.signal })
+      .then((result) => {
+        if (!ctrl.signal.aborted) setHistory(result.chats);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted)
+          setHistoryError('Could not load saved chats.');
+      });
+    return () => ctrl.abort();
+  }, [bridge, bridgeRequest, historyVersion]);
+
+  const savingOption = bridge?.local && (
+    <label className="flex items-center gap-2 text-sm">
+      <Checkbox
+        checked={saveChat}
+        onCheckedChange={(value) => setSaveChat(value === true)}
+      />
+      Save new chats on this desktop
+    </label>
+  );
 
   function reconnect() {
     setAttempt((current) => current + 1);
@@ -353,7 +390,7 @@ export default function HarnessDemo() {
   useEffect(() => {
     const element = chatScroll.current;
     if (element) element.scrollTop = element.scrollHeight;
-  }, [events, view]);
+  }, [events, view, historyId]);
 
   useEffect(() => {
     if (!sessionId || !capability) return;
@@ -410,10 +447,13 @@ export default function HarnessDemo() {
     setTurnActive(false);
     setStreamError('');
     cursor.current = 0;
+    setHistoryVersion((n) => n + 1);
     return true;
   }
 
   async function startSession(provider = selectedProvider) {
+    setChoosing(false);
+    setHistoryId('');
     setBusy(true);
     setError('');
     if (!(await closeSession())) {
@@ -433,7 +473,7 @@ export default function HarnessDemo() {
         }),
       });
       setSession({ id: result.sessionId, capability });
-      setSaveChat(false);
+      setHistoryVersion((n) => n + 1);
       setMemoryIds([]);
       setDatasetText('');
     } catch (cause) {
@@ -484,6 +524,10 @@ export default function HarnessDemo() {
         const event = JSON.parse(data.slice(6)) as BridgeEvent;
         if (!event.sequence || event.sequence <= cursor.current) continue;
         cursor.current = event.sequence;
+        if (event.type === 'history_changed') {
+          setHistoryVersion((n) => n + 1);
+          continue;
+        }
         if (event.type === 'turn_started' || event.type === 'user_message')
           setTurnActive(true);
         if (event.type === 'turn_completed' || event.type === 'terminal')
@@ -623,260 +667,320 @@ export default function HarnessDemo() {
               <div className="application-shell">
                 <aside className="convo-list">
                   <div className="convo-head">
-                    {bridge?.local ? (
-                      <button
-                        className="btn ghost sm"
-                        onClick={() => setView('history')}
-                      >
-                        Saved chats
-                      </button>
-                    ) : (
-                      <span>Harness chats</span>
-                    )}
+                    <span>Chats</span>
                     <button
                       className="btn ghost sm"
-                      disabled={busy}
-                      onClick={() => setView('harnesses')}
+                      disabled={busy || working}
+                      onClick={() => setChoosing(true)}
                     >
                       + New
                     </button>
                   </div>
                   <div className="convo-scroll">
-                    <button
-                      className="convo-item active"
-                      onClick={() => setView('harnesses')}
-                    >
-                      <span className="harness-logo sm tone-blue">
-                        {providerInitials[selectedProvider]}
-                      </span>
-                      <span className="convo-body">
-                        <span className="convo-title">
-                          {sessionId ? 'Current chat' : 'New harness session'}
-                        </span>
-                        <span className="convo-snippet">
-                          {providerLabels[selectedProvider]}
-                        </span>
-                        <span className="convo-meta">
-                          <span className="dot on" />{' '}
-                          {sessionId ? 'Active' : 'Ready to start'}
-                        </span>
-                      </span>
-                    </button>
-                  </div>
-                </aside>
-                <div className="chat-pane">
-                  <div className="chat-head">
-                    <div className="chat-head-left">
-                      <div className="harness-logo sm tone-blue">
-                        {providerInitials[selectedProvider]}
-                      </div>
-                      <div>
-                        <div className="chat-title">
-                          {providerLabels[selectedProvider]}
-                        </div>
-                        <div className="chat-meta">
-                          {providerProtocols[selectedProvider]} · local bridge
-                        </div>
-                      </div>
-                    </div>
-                    {sessionId && (
+                    {(sessionId ||
+                      (events.length > 0 &&
+                        !history?.some((row) =>
+                          events[0].id.startsWith(row.id + ':'),
+                        ))) && (
                       <button
-                        className="btn ghost sm"
-                        onClick={() => void closeSession()}
+                        className={
+                          historyId ? 'convo-item' : 'convo-item active'
+                        }
+                        onClick={() => setHistoryId('')}
                       >
-                        End chat
+                        <span className="convo-body">
+                          <span className="convo-title">
+                            {events.find((row) => row.type === 'user_message')
+                              ?.text || providerLabels[selectedProvider]}
+                          </span>
+                          <span className="convo-snippet">
+                            {sessionId ? 'Current chat' : 'Last chat'} ·{' '}
+                            {providerLabels[selectedProvider]}
+                          </span>
+                        </span>
                       </button>
                     )}
-                    <button className="memory-chip" onClick={openMemory}>
-                      Memory
-                    </button>
-                  </div>
-                  <div className="chat-scroll" ref={chatScroll}>
-                    <div className="chat-thread">
-                      {!sessionId && !busy && !events.length && (
-                        <div className="placeholder-card">
-                          <div className="eyebrow">Home / Chat</div>
-                          <h2>Start a harness conversation</h2>
-                          <p>
-                            Choose an installed harness, start a native session
-                            and keep the provider runtime and permissions under
-                            your control.
-                          </p>
-                          <button
-                            className="btn primary"
-                            onClick={() => setView('harnesses')}
-                          >
-                            Choose Harness
-                          </button>
-                        </div>
-                      )}
-                      {events.map((event) =>
-                        event.type === 'approval_request' ||
-                        event.type === 'user_input_request' ? (
-                          <NativeRequest
-                            key={event.id}
-                            event={event}
-                            respond={respond}
-                          />
-                        ) : event.type === 'assistant_message' ? (
-                          <div className="msg" key={event.id}>
-                            <div className="msg-avatar tone-blue">
-                              {providerInitials[selectedProvider]}
-                            </div>
-                            <div className="msg-content">
-                              <p className="whitespace-pre-wrap break-words">
-                                {event.text}
-                              </p>
-                            </div>
-                          </div>
-                        ) : event.type === 'user_message' ? (
-                          <div className="msg msg-user" key={event.id}>
-                            <div className="bubble-user">
-                              {eventText(event)}
-                            </div>
-                          </div>
-                        ) : event.error ? (
-                          <div key={event.id} className="view-sub" role="alert">
-                            {eventText(event)}
-                          </div>
-                        ) : event.type === 'turn_completed' &&
-                          event.status === 'failed' ? (
-                          <div key={event.id} role="alert">
-                            The harness could not finish this turn.
-                          </div>
-                        ) : event.type === 'turn_completed' &&
-                          !['completed', 'end_turn'].includes(
-                            event.status ?? '',
-                          ) ? (
-                          <div key={event.id} role="status">
-                            Turn ended · {event.status ?? 'unknown'}
-                          </div>
-                        ) : [
-                            'started',
-                            'ready',
-                            'turn_started',
-                            'turn_completed',
-                          ].includes(event.type) ? null : (
-                          <div className="tool-card" key={event.id}>
-                            <div className="tool-head">
-                              <span className="tool-name">
-                                {event.tool || event.type.replaceAll('_', ' ')}
-                              </span>
-                              <span className="tool-arg">
-                                {event.tool ? event.status : eventText(event)}
-                              </span>
-                            </div>
-                          </div>
-                        ),
-                      )}
-                      {sessionId &&
-                        !ready &&
-                        events.at(-1)?.type === 'started' && (
-                          <p className="view-sub" role="status">
-                            Starting {providerLabels[selectedProvider]}…
-                          </p>
-                        )}
-                      {ready &&
-                        !events.some(
-                          (event) => event.type === 'user_message',
-                        ) && (
-                          <p className="view-sub" role="status">
-                            {providerLabels[selectedProvider]} is ready. Send a
-                            message to begin.
-                          </p>
-                        )}
-                      {working && (
-                        <p className="view-sub" role="status">
-                          Waiting for {providerLabels[selectedProvider]}…
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                  <div className="composer-wrap">
-                    <div className="composer">
-                      <textarea
-                        rows={2}
-                        value={message}
-                        onChange={(event) => setMessage(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === 'Enter' && !event.shiftKey) {
-                            event.preventDefault();
-                            void sendMessage();
-                          }
-                        }}
-                        placeholder={`Message ${providerLabels[selectedProvider]}…`}
-                        disabled={!ready}
-                      />
-                      <div className="composer-foot">
-                        <div className="composer-left">
-                          <button
-                            className="memory-attach"
-                            onClick={openMemory}
-                          >
-                            Open Memory
-                          </button>
-                          <span className="composer-hint">
-                            Review native requests in chat
-                          </span>
-                        </div>
-                        <div>
+                    {bridge?.local ? (
+                      <>
+                        {historyError ? (
                           <button
                             className="btn ghost sm"
-                            disabled={!ready || !turnActive}
-                            onClick={() => void cancel()}
+                            onClick={() => setHistoryVersion((n) => n + 1)}
                           >
-                            Cancel
-                          </button>{' '}
-                          <button
-                            className="btn primary sm"
-                            disabled={!ready || working || !message.trim()}
-                            onClick={() => void sendMessage()}
-                          >
-                            Send
+                            {historyError} Retry
                           </button>
-                        </div>
-                      </div>
-                    </div>
-                    {streamError && <div role="status">{streamError}</div>}
-                    {error && eventText(events.at(-1)) !== error && (
-                      <div
-                        className="info-note"
-                        style={{ margin: '8px auto 0', maxWidth: 720 }}
-                      >
-                        {error}
-                      </div>
+                        ) : history?.length === 0 && !sessionId ? (
+                          <p className="view-sub">No saved chats yet</p>
+                        ) : null}
+                        {history
+                          ?.filter((row) => row.id !== sessionId)
+                          .map((row) => (
+                            <button
+                              key={row.id}
+                              className={
+                                historyId === row.id
+                                  ? 'convo-item active'
+                                  : 'convo-item'
+                              }
+                              onClick={() => setHistoryId(row.id)}
+                            >
+                              <span className="convo-body">
+                                <span className="convo-title">
+                                  {row.title || 'Saved chat'}
+                                </span>
+                                <span className="convo-snippet">
+                                  {providerLabels[
+                                    row.provider as ProviderName
+                                  ] || row.provider}{' '}
+                                  ·{' '}
+                                  {dayjs(row.createdAt).format('MMM D, HH:mm')}
+                                </span>
+                              </span>
+                            </button>
+                          ))}
+                      </>
+                    ) : (
+                      <p className="view-sub">
+                        {bridge
+                          ? 'History is available on the desktop.'
+                          : bridgeStatus}
+                      </p>
                     )}
                   </div>
-                </div>
-                <aside className="context-panel">
-                  <div className="info-section">
-                    <div className="card-kicker">Session</div>
-                    <div className="server-row">
-                      <span>Status</span>
-                      <b>
-                        <span
-                          className={`status-dot ${sessionId ? 'on' : 'off'}`}
-                        />{' '}
-                        {working ? 'Working' : ready ? 'Ready' : 'Idle'}
-                      </b>
-                    </div>
-                    <div className="server-row">
-                      <span>Provider</span>
-                      <b>{providerLabels[selectedProvider]}</b>
-                    </div>
-                    <div className="server-row">
-                      <span>Events</span>
-                      <b>{events.length}</b>
-                    </div>
-                  </div>
-                  <div className="info-section">
-                    <div className="card-kicker">Bridge</div>
-                    <p className="view-sub">
-                      The local bridge launches the user-installed runtime and
-                      keeps credentials outside RAGFlow.
-                    </p>
-                  </div>
                 </aside>
+                {historyId && bridge?.local ? (
+                  <SavedChats
+                    key={historyId}
+                    id={historyId}
+                    request={bridgeRequest}
+                    onBack={() => setHistoryId('')}
+                    onCompiled={() => setMemoryRefresh((n) => n + 1)}
+                  />
+                ) : (
+                  <>
+                    <div className="chat-pane">
+                      <div className="chat-head">
+                        <div className="chat-head-left">
+                          <div className="harness-logo sm tone-blue">
+                            {providerInitials[selectedProvider]}
+                          </div>
+                          <div>
+                            <div className="chat-title">
+                              {providerLabels[selectedProvider]}
+                            </div>
+                            <div className="chat-meta">
+                              {providerProtocols[selectedProvider]} · local
+                              bridge
+                            </div>
+                          </div>
+                        </div>
+                        {sessionId && (
+                          <button
+                            className="btn ghost sm"
+                            onClick={() => void closeSession()}
+                          >
+                            End chat
+                          </button>
+                        )}
+                        <button className="memory-chip" onClick={openMemory}>
+                          Memory
+                        </button>
+                      </div>
+                      <div className="chat-scroll" ref={chatScroll}>
+                        <div className="chat-thread">
+                          {!sessionId && !busy && !events.length && (
+                            <div className="placeholder-card">
+                              <div className="eyebrow">Home / Chat</div>
+                              <h2>Start a harness conversation</h2>
+                              <p>
+                                Choose an installed harness, start a native
+                                session and keep the provider runtime and
+                                permissions under your control.
+                              </p>
+                              <button
+                                className="btn primary"
+                                onClick={() => setChoosing(true)}
+                              >
+                                Choose agent
+                              </button>
+                            </div>
+                          )}
+                          {events.map((event) =>
+                            event.type === 'approval_request' ||
+                            event.type === 'user_input_request' ? (
+                              <NativeRequest
+                                key={event.id}
+                                event={event}
+                                respond={respond}
+                              />
+                            ) : event.type === 'assistant_message' ? (
+                              <div className="msg" key={event.id}>
+                                <div className="msg-avatar tone-blue">
+                                  {providerInitials[selectedProvider]}
+                                </div>
+                                <div className="msg-content">
+                                  <p className="whitespace-pre-wrap break-words">
+                                    {event.text}
+                                  </p>
+                                </div>
+                              </div>
+                            ) : event.type === 'user_message' ? (
+                              <div className="msg msg-user" key={event.id}>
+                                <div className="bubble-user">
+                                  {eventText(event)}
+                                </div>
+                              </div>
+                            ) : event.error ? (
+                              <div
+                                key={event.id}
+                                className="view-sub"
+                                role="alert"
+                              >
+                                {eventText(event)}
+                              </div>
+                            ) : event.type === 'turn_completed' &&
+                              event.status === 'failed' ? (
+                              <div key={event.id} role="alert">
+                                The harness could not finish this turn.
+                              </div>
+                            ) : event.type === 'turn_completed' &&
+                              !['completed', 'end_turn'].includes(
+                                event.status ?? '',
+                              ) ? (
+                              <div key={event.id} role="status">
+                                Turn ended · {event.status ?? 'unknown'}
+                              </div>
+                            ) : [
+                                'started',
+                                'ready',
+                                'turn_started',
+                                'turn_completed',
+                              ].includes(event.type) ? null : (
+                              <div className="tool-card" key={event.id}>
+                                <div className="tool-head">
+                                  <span className="tool-name">
+                                    {event.tool ||
+                                      event.type.replaceAll('_', ' ')}
+                                  </span>
+                                  <span className="tool-arg">
+                                    {event.tool
+                                      ? event.status
+                                      : eventText(event)}
+                                  </span>
+                                </div>
+                              </div>
+                            ),
+                          )}
+                          {sessionId &&
+                            !ready &&
+                            events.at(-1)?.type === 'started' && (
+                              <p className="view-sub" role="status">
+                                Starting {providerLabels[selectedProvider]}…
+                              </p>
+                            )}
+                          {ready &&
+                            !events.some(
+                              (event) => event.type === 'user_message',
+                            ) && (
+                              <p className="view-sub" role="status">
+                                {providerLabels[selectedProvider]} is ready.
+                                Send a message to begin.
+                              </p>
+                            )}
+                          {working && (
+                            <p className="view-sub" role="status">
+                              Waiting for {providerLabels[selectedProvider]}…
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="composer-wrap">
+                        <div className="composer">
+                          <textarea
+                            rows={2}
+                            value={message}
+                            onChange={(event) => setMessage(event.target.value)}
+                            onKeyDown={(event) => {
+                              if (event.key === 'Enter' && !event.shiftKey) {
+                                event.preventDefault();
+                                void sendMessage();
+                              }
+                            }}
+                            placeholder={`Message ${providerLabels[selectedProvider]}…`}
+                            disabled={!ready}
+                          />
+                          <div className="composer-foot">
+                            <div className="composer-left">
+                              <button
+                                className="memory-attach"
+                                onClick={openMemory}
+                              >
+                                Open Memory
+                              </button>
+                              <span className="composer-hint">
+                                Review native requests in chat
+                              </span>
+                            </div>
+                            <div>
+                              <button
+                                className="btn ghost sm"
+                                disabled={!ready || !turnActive}
+                                onClick={() => void cancel()}
+                              >
+                                Cancel
+                              </button>{' '}
+                              <button
+                                className="btn primary sm"
+                                disabled={!ready || working || !message.trim()}
+                                onClick={() => void sendMessage()}
+                              >
+                                Send
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                        {streamError && <div role="status">{streamError}</div>}
+                        {error && eventText(events.at(-1)) !== error && (
+                          <div
+                            className="info-note"
+                            style={{ margin: '8px auto 0', maxWidth: 720 }}
+                          >
+                            {error}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <aside className="context-panel">
+                      <div className="info-section">
+                        <div className="card-kicker">Session</div>
+                        <div className="server-row">
+                          <span>Status</span>
+                          <b>
+                            <span
+                              className={`status-dot ${sessionId ? 'on' : 'off'}`}
+                            />{' '}
+                            {working ? 'Working' : ready ? 'Ready' : 'Idle'}
+                          </b>
+                        </div>
+                        <div className="server-row">
+                          <span>Provider</span>
+                          <b>{providerLabels[selectedProvider]}</b>
+                        </div>
+                        <div className="server-row">
+                          <span>Events</span>
+                          <b>{events.length}</b>
+                        </div>
+                      </div>
+                      <div className="info-section">
+                        <div className="card-kicker">Bridge</div>
+                        <p className="view-sub">
+                          The local bridge launches the user-installed runtime
+                          and keeps credentials outside RAGFlow.
+                        </p>
+                      </div>
+                    </aside>
+                  </>
+                )}
               </div>
             </section>
           )}
@@ -966,18 +1070,7 @@ export default function HarnessDemo() {
                         {datasetIds.length} datasets
                       </button>
                     )}
-                    {bridge?.local && (
-                      <label className="flex items-center gap-2">
-                        <Checkbox
-                          checked={saveChat}
-                          onCheckedChange={(checked) =>
-                            setSaveChat(checked === true)
-                          }
-                        />
-                        Save the next chat’s text on this desktop after each
-                        turn
-                      </label>
-                    )}
+                    {savingOption}
                     <div className="section-row">
                       <h3 className="section-title">Installed harnesses</h3>
                       <span className="section-sub">
@@ -1151,13 +1244,51 @@ export default function HarnessDemo() {
             </section>
           )}
 
-          {view === 'history' && bridge?.local && (
-            <SavedChats
-              request={bridgeRequest}
-              onBack={() => setView('home')}
-              onCompiled={() => setMemoryRefresh((n) => n + 1)}
-            />
-          )}
+          <Dialog open={choosing} onOpenChange={setChoosing}>
+            <DialogContent className="max-w-[min(420px,94vw)]">
+              <DialogTitle>New chat</DialogTitle>
+              <DialogDescription>
+                {sessionId
+                  ? 'Choosing an agent ends the current session.'
+                  : 'Choose an agent to start a chat.'}
+              </DialogDescription>
+              {displayedProviders.map(({ provider, available }) => (
+                <Button
+                  variant="outline"
+                  className="justify-between"
+                  key={provider}
+                  disabled={
+                    !available || !bridge || busy || working || connecting
+                  }
+                  onClick={() => void startSession(provider)}
+                >
+                  {providerLabels[provider]}
+                  <span className="text-xs">
+                    {available ? 'Start chat' : 'Unavailable'}
+                  </span>
+                </Button>
+              ))}
+              {savingOption}
+              {bridge?.local &&
+                (memoryIds.length > 0 || datasetIds.length > 0) && (
+                  <p>
+                    {memoryIds.length} Memory pages · {datasetIds.length}{' '}
+                    datasets selected
+                  </p>
+                )}
+              {!connectedCount && (
+                <Button
+                  variant="ghost"
+                  onClick={() => {
+                    setChoosing(false);
+                    setView('harnesses');
+                  }}
+                >
+                  Check harness connection
+                </Button>
+              )}
+            </DialogContent>
+          </Dialog>
           {memoryVisited && (
             <div style={{ display: view === 'memory' ? 'contents' : 'none' }}>
               {bridge && !bridge.local ? (

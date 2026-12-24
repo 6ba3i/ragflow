@@ -118,7 +118,6 @@ export function createChatStore(home) {
           await atomicWrite(path.join(root, id + '.json'), content);
         }).catch(() => onError('Could not save chat. Check the desktop data folder.'));
         return writes;
-        return;
       }
       if (!turnId || !['user_message','assistant_delta','assistant_message'].includes(event.type)
           || typeof event.text !== 'string') return;

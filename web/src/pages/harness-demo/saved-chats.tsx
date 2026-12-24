@@ -1,44 +1,39 @@
 import { useEffect, useState } from 'react';
-import dayjs from 'dayjs';
+
 import { Button } from '@/components/ui/button';
 
-type Entry = { id: string; provider: string; createdAt: string; count: number };
+export type Entry = {
+  id: string;
+  title?: string;
+  provider: string;
+  createdAt: string;
+  count: number;
+};
 type Chat = Entry & { messages: { id: string; role: string; text: string }[] };
 
 export default function SavedChats({
   request,
+  id,
   onBack,
   onCompiled,
 }: {
+  id: string;
   request: <T>(path: string, init?: RequestInit) => Promise<T>;
   onBack: () => void;
   onCompiled: () => void;
 }) {
-  const [entries, setEntries] = useState<Entry[]>();
   const [chat, setChat] = useState<Chat>();
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   useEffect(() => {
     const controller = new AbortController();
-    request<{ chats: Entry[] }>('/v1/chats', { signal: controller.signal })
-      .then(({ chats }) => setEntries(chats))
+    request<Chat>('/v1/chats/' + id, { signal: controller.signal })
+      .then(setChat)
       .catch(() => {
-        if (!controller.signal.aborted)
-          setStatus('Unable to load saved chats.');
+        if (!controller.signal.aborted) setStatus('Unable to open chat.');
       });
     return () => controller.abort();
-  }, [request]);
-  async function open(id: string) {
-    setBusy(true);
-    setStatus('');
-    try {
-      setChat(await request<Chat>('/v1/chats/' + id));
-    } catch {
-      setStatus('Unable to open chat.');
-    } finally {
-      setBusy(false);
-    }
-  }
+  }, [request, id]);
   async function compile() {
     if (!chat) return;
     setBusy(true);
@@ -66,19 +61,12 @@ export default function SavedChats({
     <section className="screen active">
       <div className="screen-body share-scroll space-y-4">
         <div className="flex flex-wrap items-center gap-3">
-          <Button
-            variant="outline"
-            disabled={busy}
-            onClick={() => {
-              if (chat) {
-                setChat(undefined);
-                setStatus('');
-              } else onBack();
-            }}
-          >
-            {chat ? 'Saved chats' : 'Back to chat'}
+          <Button variant="outline" disabled={busy} onClick={onBack}>
+            Back to chat
           </Button>
-          <h1 className="view-title">{chat ? chat.provider : 'Saved chats'}</h1>
+          <h1 className="view-title truncate">
+            {chat?.title || chat?.provider || 'Saved chat'}
+          </h1>
           {chat && (
             <Button disabled={busy} onClick={compile}>
               Copy transcript to Memory
@@ -90,29 +78,12 @@ export default function SavedChats({
           harness.
         </p>
         {status && <p role="status">{status}</p>}
-        {chat ? (
-          chat.messages.map((message) => (
-            <article className="card" key={message.id}>
-              <strong>{message.role}</strong>
-              <p className="whitespace-pre-wrap break-words">{message.text}</p>
-            </article>
-          ))
-        ) : entries?.length === 0 ? (
-          <p>No saved chats. Enable saving before opening a harness.</p>
-        ) : (
-          entries?.map((entry) => (
-            <button
-              key={entry.id}
-              className="convo-item"
-              disabled={busy}
-              onClick={() => void open(entry.id)}
-            >
-              {entry.provider} ·{' '}
-              {dayjs(entry.createdAt).format('YYYY-MM-DD HH:mm')} ·{' '}
-              {entry.count} messages
-            </button>
-          ))
-        )}
+        {chat?.messages.map((message) => (
+          <article className="card" key={message.id}>
+            <strong>{message.role}</strong>
+            <p className="whitespace-pre-wrap break-words">{message.text}</p>
+          </article>
+        ))}
       </div>
     </section>
   );
