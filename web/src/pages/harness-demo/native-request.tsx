@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useState, type ChangeEvent, type FormEvent } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 
@@ -24,6 +24,7 @@ export type NativeRequestEvent = {
     question: string;
     options?: { label: string; description: string }[];
     isOther?: boolean;
+    multiSelect?: boolean;
   }[];
 };
 
@@ -42,6 +43,7 @@ export function NativeRequest({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [textAnswers, setTextAnswers] = useState<Record<string, string>>({});
   const { params, questions, requestId } = event;
   async function send(response: object) {
     setBusy(true);
@@ -58,14 +60,27 @@ export function NativeRequest({
       );
     }
   }
+  function changeTextAnswer(e: ChangeEvent<HTMLInputElement>) {
+    const { name, value } = e.target;
+    setTextAnswers((current) => ({ ...current, [name]: value }));
+  }
   function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const values = new FormData(e.currentTarget);
-    void send({
-      answers: Object.fromEntries(
-        questions!.map(({ id }, i) => [id, values.get(String(i))]),
-      ),
+    const answers = questions!.map(({ id, multiSelect }, i) => {
+      const choices = values
+        .getAll(String(i))
+        .filter(
+          (value): value is string =>
+            typeof value === 'string' && !!value.trim(),
+        );
+      return [id, multiSelect ? choices : choices[0]] as const;
     });
+    if (answers.some(([, answer]) => !answer?.length)) {
+      setError('Please answer every question.');
+      return;
+    }
+    void send({ answers: Object.fromEntries(answers) });
   }
   const { options, availableDecisions, ...details } = params ?? {};
   return (
@@ -76,34 +91,39 @@ export function NativeRequest({
             <fieldset key={q.id} disabled={busy}>
               <legend className="font-medium">{q.header}</legend>
               <p>{q.question}</p>
-              {q.options?.length && !q.isOther ? (
-                q.options.map((option) => (
+              {(!q.isOther || q.multiSelect) &&
+                q.options?.map((option) => (
                   <label key={option.label} className="block">
                     <input
-                      required
-                      type="radio"
+                      required={!q.multiSelect}
+                      type={q.multiSelect ? 'checkbox' : 'radio'}
                       name={String(i)}
                       value={option.label}
                     />{' '}
                     {option.label} — {option.description}
                   </label>
-                ))
-              ) : (
+                ))}
+              {(!q.options?.length || q.isOther) && (
                 <>
                   <Input
-                    required
+                    required={!q.multiSelect}
                     autoComplete="off"
                     name={String(i)}
-                    aria-label={q.question}
-                    list={requestId + i.toString()}
+                    value={textAnswers[i] ?? ''}
+                    onChange={changeTextAnswer}
+                    aria-label={q.multiSelect ? 'Other answer' : q.question}
+                    placeholder={q.multiSelect ? 'Other answer' : undefined}
+                    list={q.multiSelect ? undefined : requestId + i.toString()}
                   />
-                  <datalist id={requestId + i.toString()}>
-                    {q.options?.map((o) => (
-                      <option key={o.label} value={o.label}>
-                        {o.description}
-                      </option>
-                    ))}
-                  </datalist>
+                  {!q.multiSelect && (
+                    <datalist id={requestId + i.toString()}>
+                      {q.options?.map((o) => (
+                        <option key={o.label} value={o.label}>
+                          {o.description}
+                        </option>
+                      ))}
+                    </datalist>
+                  )}
                 </>
               )}
             </fieldset>

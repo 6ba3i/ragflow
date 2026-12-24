@@ -105,7 +105,7 @@ export function sessionMcpDescriptor(endpoint, capability) {
   const args = [fileURLToPath(import.meta.url)];
   return {
     acp: { name: 'ragflow_session', command, args, env: Object.entries(env).map(([name, value]) => ({ name, value })) },
-    codex: { command, args, env },
+    stdio: { command, args, env },
   };
 }
 

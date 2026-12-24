@@ -69,7 +69,7 @@ export function createCodexAdapter(session, sendLine, publish) {
     const options = {
       approvalPolicy: 'on-request',
       cwd: session.root,
-      ...(session.mcp && { config: { mcp_servers: { ragflow_session: session.mcp.codex } } }),
+      ...(session.mcp && { config: { mcp_servers: { ragflow_session: session.mcp.stdio } } }),
       sandbox: 'workspace-write',
     };
     let result;
