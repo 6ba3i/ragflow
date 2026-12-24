@@ -1,14 +1,8 @@
 //! RAGFlow desktop shell.
 //!
-//! The shell is a window and a process supervisor, nothing else. All product
-//! logic lives in the Go sidecar (the `desktop` build of `ragflow_server.go`),
-//! which serves the bundled web frontend on a loopback port and publishes that
-//! URL in a ready file. The shell waits for the file, points the window at it,
-//! and kills the sidecar when the window closes.
-//!
-//! Keeping the shell this thin is what keeps the app small: no bundled Chromium
-//! (the system WebView does the rendering) and no duplicated assets (the Go
-//! binary carries the frontend).
+//! The Go engine serves the embedded frontend on loopback. On Linux the
+//! harness bridge supervises that engine and publishes its URL once both
+//! services are listening. The shell owns the supervisor's stdin pipe.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -80,35 +74,39 @@ fn main() {
             // The window exists before the engine is ready, showing the bundled
             // placeholder; it is then redirected to the app's own origin.
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("RAGFlow")
+                .title(&app.package_info().name)
                 .inner_size(1280.0, 840.0)
                 .min_inner_size(960.0, 640.0)
                 .build()?;
 
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                match wait_for_url(&ready_file, READY_TIMEOUT) {
-                    Some(url) => {
-                        let script = format!("window.location.replace({url:?});");
-                        if let Err(err) = window.eval(&script) {
-                            eprintln!("ragflow: could not open {url}: {err}");
-                        }
-                    }
-                    None => eprintln!(
-                        "ragflow: the engine did not publish a UI URL within {}s; see the log next to the data directory",
-                        READY_TIMEOUT.as_secs()
-                    ),
-                }
-                // A dead sidecar means a dead app: leaving the window up would
-                // show connection errors forever.
-                loop {
-                    std::thread::sleep(Duration::from_secs(2));
-                    let running = child
+                let running = || {
+                    child
                         .lock()
                         .ok()
                         .and_then(|mut guard| guard.as_mut().map(|c| matches!(c.try_wait(), Ok(None))))
-                        .unwrap_or(false);
-                    if !running {
+                        .unwrap_or(false)
+                };
+                let url = wait_for_url(&ready_file, READY_TIMEOUT, running);
+                let _ = std::fs::remove_file(&ready_file);
+                let Some(mut url) = url else {
+                    let _ = window.eval(
+                        "document.querySelector('h1').textContent = 'Could not start RAGFlow';
+                         document.querySelector('p').textContent = 'Check for another open instance or see engine.log.';
+                         document.querySelector('.slow').remove();",
+                    );
+                    return;
+                };
+                if cfg!(target_os = "linux") {
+                    url.push_str("harness-demo");
+                }
+                if let Err(err) = window.eval(format!("window.location.replace({url:?});")) {
+                    eprintln!("ragflow: could not open {url}: {err}");
+                }
+                loop {
+                    std::thread::sleep(Duration::from_secs(2));
+                    if !running() {
                         handle.exit(1);
                         return;
                     }
@@ -123,6 +121,15 @@ fn main() {
                 if let Some(state) = app.try_state::<Sidecar>() {
                     if let Ok(mut guard) = state.0.lock() {
                         if let Some(mut child) = guard.take() {
+                            if child.stdin.take().is_some() {
+                                let deadline = Instant::now() + Duration::from_secs(10);
+                                while Instant::now() < deadline {
+                                    if let Ok(Some(_)) = child.try_wait() {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
+                            }
                             let _ = child.kill();
                             let _ = child.wait();
                         }
@@ -132,10 +139,10 @@ fn main() {
         });
 }
 
-/// default_data_dir is `~/.ragflow` on every platform: one short, predictable
-/// name next to the other tool directories, rather than a nested
-/// application-support path.
 fn default_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if cfg!(target_os = "linux") {
+        return Ok(app.path().app_local_data_dir()?.join("data"));
+    }
     Ok(app.path().home_dir()?.join(".ragflow"))
 }
 
@@ -144,6 +151,9 @@ fn default_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, Box<dyn std::erro
 /// it with `--settings-file`, so both halves write and read one file without
 /// duplicating the platform rules.
 fn settings_path(app: &tauri::AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if cfg!(target_os = "linux") {
+        return Ok(app.path().app_config_dir()?.join("settings.json"));
+    }
     Ok(app
         .path()
         .config_dir()?
@@ -178,12 +188,8 @@ fn write_settings(path: &Path, data_dir: &Path) -> Result<(), Box<dyn std::error
 
 /// seed_settings writes the initial choice once. An installation that already
 /// has data in the platform application-data directory keeps using it: moving a
-/// user's index on upgrade would look like data loss. A fresh install starts in
-/// `~/.ragflow`.
-fn seed_settings(
-    app: &tauri::AppHandle,
-    path: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
+/// user's index on upgrade would look like data loss. A fresh install uses the platform default.
+fn seed_settings(app: &tauri::AppHandle, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if path.is_file() {
         return Ok(());
     }
@@ -198,7 +204,7 @@ fn seed_settings(
 
 /// data_dir is the engine's root: `RAGFLOW_DATA_DIR` first (a development
 /// override), then the working directory saved in the settings file, then
-/// `~/.ragflow`.
+/// the platform default.
 fn data_dir(
     app: &tauri::AppHandle,
     settings_file: Option<&Path>,
@@ -219,7 +225,7 @@ fn data_dir(
 fn ready_file(app: &tauri::AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let dir = app.path().app_cache_dir()?;
     std::fs::create_dir_all(&dir)?;
-    Ok(dir.join("ui-ready.json"))
+    Ok(dir.join(format!("ui-ready-{}.json", std::process::id())))
 }
 
 /// The sidecar is bundled as a resource next to the shell (`binaries/` inside
@@ -235,20 +241,36 @@ fn spawn_sidecar(
     let exe = sidecar_path(app)?;
     let log = app.path().app_log_dir()?;
     std::fs::create_dir_all(&log)?;
-    let log = std::fs::OpenOptions::new().create(true).append(true).open(log.join("engine.log"))?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log.join("engine.log"))?;
 
-    let mut command = Command::new(&exe);
-    command
-        .arg("--ui")
-        .arg("--data-dir")
-        .arg(data_dir);
+    let resources = app.path().resource_dir()?;
+    let mut command = if cfg!(target_os = "linux") {
+        let mut supervisor = Command::new("flock");
+        supervisor
+            .args(["-n", "-F"])
+            .arg(ready_file.with_file_name("desktop.lock"))
+            .arg("node")
+            .arg(resources.join("binaries/bridge/native.mjs"))
+            .arg(&exe)
+            .arg(ready_file)
+            .stdin(Stdio::piped());
+        supervisor
+    } else {
+        let mut engine = Command::new(&exe);
+        engine
+            .arg("--ui-ready-file")
+            .arg(ready_file)
+            .stdin(Stdio::null());
+        engine
+    };
+    command.arg("--ui").arg("--data-dir").arg(data_dir);
     if let Some(path) = settings_file {
         command.arg("--settings-file").arg(path);
     }
     command
-        .arg("--ui-ready-file")
-        .arg(ready_file)
-        .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log));
 
@@ -270,8 +292,8 @@ fn spawn_sidecar(
     // resources. Say where they are rather than let the engine guess: on Windows
     // and Linux the binary and the resources live in different directories, so
     // its executable-relative lookup cannot find them.
-    let resources = app.path().resource_dir()?;
     for (key, dir) in [
+        ("MODEL_ASSETS_DIR", resources.join("deps")),
         ("RAGFLOW_DICT_PATH", resources.join("resource")),
         ("RAGFLOW_CONF_DIR", resources.join("conf")),
         ("DEEPDOC_MODEL_DIR", resources.join("deepdoc")),
@@ -314,13 +336,17 @@ fn sidecar_path(app: &tauri::AppHandle) -> Result<PathBuf, Box<dyn std::error::E
 
 /// Poll the ready file. The writer publishes it with a temp-and-rename, but a
 /// torn read would only cost one poll, so a parse failure is simply retried.
-fn wait_for_url(ready_file: &Path, timeout: Duration) -> Option<String> {
+fn wait_for_url(
+    ready_file: &Path,
+    timeout: Duration,
+    running: impl Fn() -> bool,
+) -> Option<String> {
     let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && running() {
         if let Ok(raw) = std::fs::read(ready_file) {
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) {
                 if let Some(url) = value.get("url").and_then(|v| v.as_str()) {
-                    if url.starts_with("http://") {
+                    if url.starts_with("http://127.0.0.1:") {
                         return Some(url.to_string());
                     }
                 }
