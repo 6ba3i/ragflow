@@ -131,15 +131,10 @@ export function createMemoryStore(home) {
     if (!page.exists) return;
     await directory(archive);
     const location = path.join(archive, `${page.path}.${page.revision}.json`);
-    let file;
     try {
-      file = await open(location, 'wx', 0o600);
-      await file.writeFile(JSON.stringify({ ...page, source, savedAt: new Date().toISOString() }));
-      await file.sync();
+      await atomicWrite(location, JSON.stringify({ ...page, source, savedAt: new Date().toISOString() }), true);
     } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-    } finally {
-      await file?.close();
+      if (error.status !== 409) throw error;
     }
   }
 
