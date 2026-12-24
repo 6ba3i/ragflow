@@ -19,7 +19,7 @@ Build the desktop frontend and serve it in another terminal.
 node desktop/bridge/preview.mjs
 ```
 
-Open [the local workspace](http://127.0.0.1:15173/harness-demo). The UI and bridge must be upgraded together. The UI uses the browser hostname and port 43174 unless built with `VITE_BRIDGE_URL`. The preview accepts `RAGFLOW_PREVIEW_DIST`, `RAGFLOW_PREVIEW_HOST` and `RAGFLOW_PREVIEW_PORT`. The bridge accepts `RAGFLOW_BRIDGE_HOST` and `RAGFLOW_BRIDGE_PORT`. Both bind to loopback by default.
+Open [the local workspace](http://127.0.0.1:15173/harness-demo). The UI and bridge must be upgraded together. The UI uses the browser hostname and port 43174 unless built with `VITE_BRIDGE_PORT` or an explicit `VITE_BRIDGE_URL`. When an existing bridge must stay running, start the updated bridge on a free port with `RAGFLOW_BRIDGE_PORT` and build with the matching `VITE_BRIDGE_PORT`. This keeps the browser hostname for LAN clients. A Vite preview restart serves the same compiled files until you rebuild `web/dist-desktop`. The preview accepts `RAGFLOW_PREVIEW_DIST`, `RAGFLOW_PREVIEW_HOST` and `RAGFLOW_PREVIEW_PORT`. The bridge accepts `RAGFLOW_BRIDGE_HOST` and `RAGFLOW_BRIDGE_PORT`. Both bind to loopback by default.
 
 Run the existing Go desktop API separately for Knowledge and Models. The preview proxies local product requests under `/api` and `/v1` to loopback port 19380. Use the same `RAGFLOW_DESKTOP_API_PORT` for preview and bridge if the API runs elsewhere on loopback. The server edition has a different authentication model.
 

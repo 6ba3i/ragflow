@@ -61,7 +61,8 @@ type BridgeEvent = NativeRequestEvent & {
 type View = 'home' | 'harnesses' | 'memory' | 'mcp' | 'models';
 
 const bridgeUrl =
-  import.meta.env.VITE_BRIDGE_URL || `http://${window.location.hostname}:43174`;
+  import.meta.env.VITE_BRIDGE_URL ||
+  `http://${window.location.hostname}:${import.meta.env.VITE_BRIDGE_PORT || 43174}`;
 const knownProviders: Provider[] = [
   { provider: 'codex', configured: false, available: false },
   { provider: 'codebuddy', configured: false, available: false },
