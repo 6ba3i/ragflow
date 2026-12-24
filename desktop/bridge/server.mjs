@@ -43,7 +43,28 @@ const LIMITS = Object.freeze({
 
 const PROVIDERS = ['codex', 'codebuddy', 'dsh'];
 const sessions = new Map();
-let capability = null;
+const devices = new Map();
+
+function revoke(device) {
+  devices.delete(device.id);
+  clearTimeout(device.timer);
+  for (const session of sessions.values()) {
+    if (session.owner !== device) continue;
+    for (const stream of session.streams) stream.end();
+    session.streams.clear();
+    stopSession(session);
+    sessions.delete(session.id);
+  }
+}
+
+function currentDevice(req) {
+  const authorization = req.headers.authorization || '';
+  if (!authorization.startsWith('Bearer ')) return;
+  const presented = authorization.slice(7);
+  const device = devices.get(presented.split('.')[0]);
+  if (device && device.address === req.socket.remoteAddress && device.origin === req.headers.origin &&
+      device.expires > Date.now() && secureEquals(presented, device.capability)) return device;
+}
 let stopping = false;
 
 function parseArgs(name, fallback) {
@@ -161,20 +182,9 @@ function requireBoundary(req, res) {
   return true;
 }
 
-function requireCapability(req, res) {
-  if (!requireBoundary(req, res)) return false;
-  const authorization = req.headers.authorization || '';
-  const presented = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
-  if (!capability || !presented || !secureEquals(presented, capability)) {
-    json(res, 401, { error: 'bridge capability rejected' });
-    return false;
-  }
-  return true;
-}
-
-function safeSession(sessionId, res) {
+function safeSession(sessionId, device, res) {
   const session = sessions.get(sessionId);
-  if (!session) {
+  if (!session || session.owner !== device) {
     json(res, 404, { error: 'session not found' });
     return null;
   }
@@ -189,6 +199,7 @@ async function readBody(req) {
     if (size > LIMITS.bodyBytes) throw new Error('request body too large');
     chunks.push(chunk);
   }
+  if (req.device && !devices.has(req.device.id)) throw new Error('Access expired');
   if (size === 0) return {};
   const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
   return JSON.parse(text);
@@ -391,12 +402,13 @@ function expireDetached(session) {
   }
 }
 
-async function createSession(provider) {
+async function createSession(provider, owner) {
   if (!PROVIDERS.includes(provider)) throw new Error('unsupported provider');
   const command = commands[provider];
   if (!await available(command)) throw new Error('Configure an executable absolute path for this provider');
   const session = {
     id: opaqueId('session'),
+    owner,
     provider,
     generation: opaqueId('generation'),
     root: path.join(BRIDGE_HOME, opaqueId('run')),
@@ -416,7 +428,7 @@ async function createSession(provider) {
   };
   const { env, tmp } = sessionEnvironment(session);
   await mkdir(tmp, { recursive: true, mode: 0o700 });
-  if (stopping || sessions.size >= 32) {
+  if (stopping || !devices.has(owner.id) || sessions.size >= 32) {
     await rm(session.root, { recursive: true, force: true });
     throw new Error("Session limit reached or service stopping");
   }
@@ -489,11 +501,43 @@ async function handle(req, res) {
   }
   if (req.method === 'POST' && url.pathname === '/v1/bootstrap') {
     if (!requireBoundary(req, res)) return;
-    if (!await allowRemoteBrowser(req, res)) return;
-    if (!capability) capability = randomBytes(32).toString('base64url');
-    return json(res, 200, { capability });
+    let device = currentDevice(req);
+    if (!device) {
+      if (!await allowRemoteBrowser(req, res)) return;
+      const address = req.socket.remoteAddress;
+      const id = opaqueId('device');
+      const ttl = 8 * 60 * 60_000;
+      device = {
+        id, address, origin: req.headers.origin,
+        local: ['127.0.0.1','::1'].includes(address),
+        expires: Date.now() + ttl,
+        capability: id + '.' + randomBytes(32).toString('base64url'),
+      };
+      device.timer = setTimeout(() => revoke(device), ttl);
+      device.timer.unref();
+      devices.set(id, device);
+    }
+    return json(res, 200, { capability: device.capability, local: device.local });
   }
-  if (parts[0] !== 'v1' || !requireCapability(req, res)) return;
+  if (parts[0] !== 'v1') return json(res, 404, {error:'Unknown route'});
+  if (!requireBoundary(req,res)) return;
+  const device = currentDevice(req);
+  if (!device) return json(res, 401, { error: 'Reconnect to the bridge' });
+  req.device = device;
+  if (parts[1] === 'devices') {
+    if (!device.local) return rejectBoundary(res);
+    if (req.method === 'GET') {
+      const remote = [...devices.values()].filter(item => !item.local)
+        .map(({id,address,expires}) => ({id,address,expires}));
+      return json(res,200,{devices:remote});
+    }
+    const target = devices.get(parts[2]);
+    if (req.method === 'DELETE' && target && !target.local) {
+      revoke(target);
+      return noContent(res);
+    }
+    return json(res,404,{error:'Device unavailable'});
+  }
   if (req.method === 'GET' && url.pathname === '/v1/providers') {
     return json(res, 200, {
       providers: await Promise.all(PROVIDERS.map(async (provider) => ({
@@ -530,7 +574,7 @@ async function handle(req, res) {
   if (req.method === 'POST' && url.pathname === '/v1/sessions') {
     try {
       const body = await readBody(req);
-      const session = await createSession(body.provider);
+      const session = await createSession(body.provider, device);
       return json(res, 201, { sessionId: session.id, generation: session.generation });
     } catch (error) {
       return json(res, 400, { error: error.message });
@@ -538,7 +582,7 @@ async function handle(req, res) {
   }
   if (parts[1] !== 'sessions') return json(res, 404, { error: 'route not found' });
   const sessionId = parts[2];
-  const session = safeSession(sessionId, res);
+  const session = safeSession(sessionId, device, res);
   if (!session) return;
   if (req.method === 'GET' && parts[3] === 'events') {
     const since = Number(url.searchParams.get('since') ?? 0);

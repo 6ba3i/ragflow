@@ -202,6 +202,7 @@ export default function HarnessDemo() {
   const [bridge, setBridge] = useState<{
     capability: string;
     providers: Provider[];
+    local: boolean;
     checkedAt: string;
   }>();
   const [connectionError, setConnectionError] = useState('');
@@ -246,6 +247,42 @@ export default function HarnessDemo() {
     (provider) => provider.available,
   ).length;
 
+  const lastCapability = useRef('');
+  const [devices, setDevices] = useState<
+    { id: string; address: string; expires: number }[]
+  >([]);
+  const bridgeRequest = useCallback(
+    <T,>(path: string, init?: RequestInit) =>
+      request<T>(path, {
+        ...init,
+        headers: { ...init?.headers, ...authorization },
+      }),
+    [authorization],
+  );
+
+  useEffect(() => {
+    if (view !== 'harnesses' || !bridge?.local) return;
+    const controller = new AbortController();
+    void bridgeRequest<{ devices: typeof devices }>('/v1/devices', {
+      signal: controller.signal,
+    })
+      .then((result) => setDevices(result.devices))
+      .catch(() => {
+        if (!controller.signal.aborted)
+          setConnectionError('Could not load approved browsers');
+      });
+    return () => controller.abort();
+  }, [view, bridge, bridgeRequest]);
+
+  async function revokeDevice(id: string) {
+    try {
+      await bridgeRequest('/v1/devices/' + id, { method: 'DELETE' });
+      setDevices((current) => current.filter((device) => device.id !== id));
+    } catch {
+      setConnectionError('Could not revoke device. Reconnect to refresh.');
+    }
+  }
+
   function reconnect() {
     setAttempt((current) => current + 1);
   }
@@ -260,13 +297,16 @@ export default function HarnessDemo() {
       setConnecting(true);
       setConnectionError('');
       try {
-        const { capability } = await request<{ capability: string }>(
-          '/v1/bootstrap',
-          {
-            method: 'POST',
-            signal,
-          },
-        );
+        const { capability, local } = await request<{
+          capability: string;
+          local: boolean;
+        }>('/v1/bootstrap', {
+          method: 'POST',
+          headers: lastCapability.current
+            ? { Authorization: 'Bearer ' + lastCapability.current }
+            : {},
+          signal,
+        });
         const { providers } = await request<{ providers: Provider[] }>(
           '/v1/providers',
           {
@@ -274,8 +314,11 @@ export default function HarnessDemo() {
             signal,
           },
         );
+        if (controller.signal.aborted) return;
+        lastCapability.current = capability;
         setBridge({
           capability,
+          local,
           providers,
           checkedAt: dayjs().format('HH:mm:ss'),
         });
@@ -889,6 +932,30 @@ export default function HarnessDemo() {
                         </button>
                       </div>
                     </div>
+                    {bridge?.local && (
+                      <div className="card">
+                        <h3>Approved remote browsers</h3>
+                        {devices.length === 0 && (
+                          <p className="view-sub">
+                            No remote browsers approved
+                          </p>
+                        )}
+                        {devices.map((device) => (
+                          <div className="server-row" key={device.id}>
+                            <span>
+                              {device.address} · expires{' '}
+                              {dayjs(device.expires).format('HH:mm')}
+                            </span>
+                            <button
+                              className="btn ghost sm"
+                              onClick={() => void revokeDevice(device.id)}
+                            >
+                              Revoke
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     <div className="section-row">
                       <h3 className="section-title">Installed harnesses</h3>
                       <span className="section-sub">
