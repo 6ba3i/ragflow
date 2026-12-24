@@ -48,7 +48,8 @@ type MemoryDocument = {
 
 type View = 'home' | 'harnesses' | 'memory' | 'mcp' | 'models';
 
-const bridgeUrl = import.meta.env.VITE_BRIDGE_URL || 'http://127.0.0.1:43174';
+const bridgeUrl =
+  import.meta.env.VITE_BRIDGE_URL || `http://${window.location.hostname}:43174`;
 const knownProviders: Provider[] = [
   { provider: 'codex', configured: false },
   { provider: 'codebuddy', configured: false },
@@ -216,7 +217,7 @@ export default function HarnessDemo() {
     const controller = new AbortController();
     const signal = AbortSignal.any([
       controller.signal,
-      AbortSignal.timeout(8000),
+      AbortSignal.timeout(35000),
     ]);
     async function connect() {
       setConnecting(true);

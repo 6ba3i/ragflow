@@ -1,11 +1,12 @@
 import http from 'node:http';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { URL } from 'node:url';
+import { promisify } from 'node:util';
 import { createCodexAdapter } from './codex.mjs';
 import { createAcpAdapter } from './acp.mjs';
 
@@ -15,6 +16,7 @@ const BRIDGE_HOME = path.resolve(
   process.env.RAGFLOW_BRIDGE_HOME || path.join(os.tmpdir(), 'ragflow-desktop-harness'),
 );
 const MEMORY_FILE = path.join(BRIDGE_HOME, 'memory', 'MEMORY.md');
+const listenAll = BRIDGE_HOST === '0.0.0.0';
 const ALLOWED_HOSTS = new Set(
   (process.env.RAGFLOW_BRIDGE_ALLOWED_HOSTS || `${BRIDGE_HOST}:${BRIDGE_PORT}`)
     .split(',')
@@ -88,7 +90,7 @@ function json(res, status, payload) {
 
 function applyCors(req, res) {
   const origin = req.headers.origin;
-  if (origin && ALLOWED_ORIGINS.has(origin)) {
+  if (origin && requestOriginAllowed(req)) {
     res.setHeader('access-control-allow-origin', origin);
     res.setHeader('vary', 'Origin');
     res.setHeader('access-control-allow-headers', 'Authorization, Content-Type');
@@ -114,7 +116,37 @@ function secureEquals(left, right) {
 function requestOriginAllowed(req) {
   const host = req.headers.host || '';
   const origin = req.headers.origin || '';
-  return ALLOWED_HOSTS.has(host) && ALLOWED_ORIGINS.has(origin);
+  const address = req.socket.localAddress;
+  const useInterfaceHost = listenAll && !process.env.RAGFLOW_BRIDGE_ALLOWED_HOSTS;
+  const useInterfaceOrigin = listenAll && !process.env.RAGFLOW_BRIDGE_ALLOWED_ORIGINS;
+  const name = address === '127.0.0.1' && host === `localhost:${BRIDGE_PORT}` ? 'localhost' : address;
+  const validHost = useInterfaceHost ? host === `${name}:${BRIDGE_PORT}` : ALLOWED_HOSTS.has(host);
+  const validOrigin = useInterfaceOrigin ? origin === `http://${name}:15173` : ALLOWED_ORIGINS.has(origin);
+  return validHost && validOrigin;
+}
+
+let approvalPending = false;
+
+async function allowRemoteBrowser(req, res) {
+  const { remoteAddress, localAddress } = req.socket;
+  if (remoteAddress === localAddress || remoteAddress === '127.0.0.1' || remoteAddress === '::1') return true;
+  if (approvalPending) {
+    json(res, 429, { error: 'Another connection is waiting for approval. Reconnect shortly.' });
+    return false;
+  }
+  approvalPending = true;
+  try {
+    await promisify(execFile)('/usr/bin/zenity', [
+      '--question', '--default-cancel', '--timeout=30', '--title=RAGFlow Desktop',
+      `--text=Allow ${remoteAddress} to use your signed-in harnesses and demo Memory?`,
+    ], { timeout: 32000 });
+    return !res.destroyed;
+  } catch {
+    if (!res.destroyed) json(res, 403, { error: 'Connection was not approved on the desktop. Click Reconnect to try again.' });
+    return false;
+  } finally {
+    approvalPending = false;
+  }
 }
 
 function rejectBoundary(res) {
@@ -401,6 +433,7 @@ async function handle(req, res) {
   }
   if (req.method === 'POST' && url.pathname === '/v1/bootstrap') {
     if (!requireBoundary(req, res)) return;
+    if (!await allowRemoteBrowser(req, res)) return;
     if (!capability) capability = randomBytes(32).toString('base64url');
     return json(res, 200, { capability });
   }
