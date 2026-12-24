@@ -215,6 +215,25 @@ async function writeMemory(content) {
 }
 
 function publish(session, type, data = {}) {
+  if (type === 'turn_completed' || type === 'terminal' || type === 'cancel_requested') {
+    for (const [requestId, pending] of session.pendingApprovals) {
+      clearTimeout(pending.timer);
+      session.pendingApprovals.delete(requestId);
+      if (type === 'cancel_requested') {
+        try { pending.deny(); } catch { failSession(session, 'Could not cancel the pending request'); }
+      }
+    }
+  }
+  if (type === 'approval_request' || type === 'user_input_request') {
+    const pending = session.pendingApprovals.get(data.requestId);
+    pending.timer = setTimeout(() => {
+      if (session.pendingApprovals.get(data.requestId) !== pending) return;
+      session.pendingApprovals.delete(data.requestId);
+      try { pending.deny(); } catch { failSession(session, 'Could not expire the pending request'); }
+      publish(session, 'request_resolved', { requestId: data.requestId, status: 'expired' });
+    }, LIMITS.approvalMs);
+    pending.timer.unref();
+  }
   const event = {
     id: `${session.id}:${++session.sequence}`,
     type,
@@ -523,38 +542,22 @@ async function handle(req, res) {
     cancelSession(session);
     return noContent(res);
   }
-  if (req.method === 'POST' && parts[3] === 'approval') {
+  if (req.method === 'POST' && ['approval', 'user-input'].includes(parts[3])) {
     try {
       const body = await readBody(req);
       const pending = session.pendingApprovals.get(body.requestId);
-      if (!pending || pending.kind !== 'approval' || pending.generation !== session.generation || session.finished) {
-        return json(res, 409, { error: 'approval request is stale or unknown' });
+      const kind = parts[3] === 'approval' ? 'approval' : 'user_input';
+      if (!pending || pending.kind !== kind || pending.generation !== session.generation ||
+          session.finished || session.failing) {
+        return json(res, 409, { error: 'Request expired or already answered' });
       }
-      if (typeof body.decision !== 'string' && typeof body.decision?.optionId !== 'string') {
-        return json(res, 400, { error: 'invalid approval decision' });
+      if (kind === 'user_input' && (!body.answers || typeof body.answers !== 'object' || Array.isArray(body.answers))) {
+        return json(res, 400, { error: 'Answers must be keyed by question ID' });
       }
-      pending.respond(body.decision);
+      pending.respond(kind === 'approval' ? body.decision : body.answers);
+      clearTimeout(pending.timer);
       session.pendingApprovals.delete(body.requestId);
-      publish(session, 'approval_decision', { requestId: body.requestId });
-      return noContent(res);
-    } catch (error) {
-      return json(res, 400, { error: error.message });
-    }
-  }
-  if (req.method === 'POST' && parts[3] === 'user-input') {
-    try {
-      const body = await readBody(req);
-      if (typeof body.requestId !== 'string' || !Array.isArray(body.answers)) {
-        return json(res, 400, { error: 'invalid user input response' });
-      }
-      const pending = session.pendingApprovals.get(body.requestId);
-      if (!pending || pending.kind !== 'user_input' || pending.generation !== session.generation || pending.used) {
-        return json(res, 409, { error: 'user input request is stale or unknown' });
-      }
-      pending.used = true;
-      session.pendingApprovals.delete(body.requestId);
-      if (pending.respond) pending.respond(body.answers);
-      publish(session, 'user_input_response', { requestId: body.requestId });
+      publish(session, 'request_resolved', { requestId: body.requestId, status: 'answered' });
       return noContent(res);
     } catch (error) {
       return json(res, 400, { error: error.message });

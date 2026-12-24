@@ -34,6 +34,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
     session.pendingApprovals.set(requestId, {
       generation: session.generation,
       kind: 'approval',
+      deny: () => response(id, { outcome: { outcome: 'cancelled' } }),
       respond(decision) {
         const selected = options.find(({ optionId }) => decision?.optionId === optionId);
         response(id, { outcome: selected

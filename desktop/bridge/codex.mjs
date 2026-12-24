@@ -62,42 +62,59 @@ export function createCodexAdapter(session, sendLine, publish) {
 
   function approval(method, id, params) {
     const requestId = `${session.id}:approval:${id}`;
+    const permissions = method === 'item/permissions/requestApproval';
+    const choices = permissions ? ['accept', 'decline'] : ['accept', 'decline', 'cancel'];
+    const availableDecisions = choices.filter(choice =>
+      (!params.availableDecisions || params.availableDecisions.includes(choice)) &&
+      (choice !== 'accept' || !params.grantRoot));
     session.pendingApprovals.set(requestId, {
       generation: session.generation,
+      nativeId: id,
       kind: 'approval',
-      used: false,
-      respond: (decision) => {
-        respond(id, { decision });
+      respond(decision) {
+        if (!availableDecisions.includes(decision)) throw new Error('Unsupported approval choice');
+        respond(id, permissions
+          ? { permissions: decision === 'accept' ? params.permissions : {}, scope: 'turn' }
+          : { decision });
       },
+      deny: () => respond(id, permissions ? { permissions: {}, scope: 'turn' } : { decision: 'cancel' }),
     });
     publish(session, 'approval_request', {
-      requestId,
-      nativeMethod: method,
+      requestId, nativeMethod: method, turnId: params.turnId,
       params: {
-        command: params.command ?? null,
-        cwd: params.cwd ?? null,
-        reason: params.reason ?? null,
-        availableDecisions: params.availableDecisions ?? null,
-        threadId: params.threadId ?? null,
-        turnId: params.turnId ?? null,
-        itemId: params.itemId ?? null,
+        command: params.command, cwd: params.cwd, reason: params.reason,
+        kind: params.kind, grantRoot: params.grantRoot, itemId: params.itemId,
+        permissions: params.permissions ?? params.additionalPermissions,
+        networkApprovalContext: params.networkApprovalContext, availableDecisions,
       },
     });
   }
 
   function userInput(id, params) {
     const requestId = `${session.id}:input:${id}`;
+    if (params.questions.some(question => question.isSecret)) {
+      respond(id, { answers: {} });
+      publish(session, 'error', { error: 'Secret input requires the native harness.' });
+      return;
+    }
     session.pendingApprovals.set(requestId, {
-      generation: session.generation,
-      kind: 'user_input',
-      used: false,
-      respond: (answers) => respond(id, { answers }),
+      generation: session.generation, nativeId: id, kind: 'user_input',
+      respond(values) {
+        const answers = Object.fromEntries(params.questions.map(question => {
+          const value = values[question.id];
+          if (typeof value !== 'string' || !value.trim() ||
+              (question.options?.length && !question.isOther &&
+                !question.options.some(option => option.label === value))) {
+            throw new Error('Invalid or missing answer');
+          }
+          return [question.id, { answers: [value] }];
+        }));
+        respond(id, { answers });
+      },
+      deny: () => respond(id, { answers: {} }),
     });
     publish(session, 'user_input_request', {
-      requestId,
-      questions: params.questions,
-      threadId: params.threadId,
-      turnId: params.turnId,
+      requestId, questions: params.questions, turnId: params.turnId,
     });
   }
 
@@ -125,7 +142,7 @@ export function createCodexAdapter(session, sendLine, publish) {
     if (message.id !== undefined && message.method && message.params) {
       if (approvalMethods.has(message.method)) approval(message.method, message.id, message.params);
       else if (message.method === 'item/tool/requestUserInput') userInput(message.id, message.params);
-      else respond(message.id, {});
+      else sendLine(session, { jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Unsupported request' } });
       return true;
     }
     if (message.method === 'item/agentMessage/delta') {
@@ -166,7 +183,16 @@ export function createCodexAdapter(session, sendLine, publish) {
       publish(session, 'native_thread_started', { nativeSessionId: message.params?.thread?.id || null });
       return true;
     }
-    if (message.method === 'serverRequest/resolved') return true;
+    if (message.method === 'serverRequest/resolved') {
+      for (const [requestId, pending] of session.pendingApprovals) {
+        if (pending.nativeId === message.params?.requestId) {
+          session.pendingApprovals.delete(requestId);
+          clearTimeout(pending.timer);
+          publish(session, 'request_resolved', { requestId });
+        }
+      }
+      return true;
+    }
     publish(session, 'protocol_event', { method: message.method || 'unknown' });
     return true;
   }
