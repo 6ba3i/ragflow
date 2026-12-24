@@ -104,6 +104,19 @@ function appendEvent(events: BridgeEvent[], event: BridgeEvent) {
       (row) => !['approval_request', 'user_input_request'].includes(row.type),
     );
   }
+  if (event.type === 'tool_update' && event.itemId) {
+    const index = events.findIndex(
+      (row) =>
+        row.type === 'tool_started' &&
+        row.itemId === event.itemId &&
+        row.turnId === event.turnId,
+    );
+    if (index >= 0) {
+      const updated = events.slice();
+      updated[index] = { ...events[index], status: event.status };
+      return updated;
+    }
+  }
   const last = events.at(-1);
   if (
     event.type === 'turn_completed' &&
@@ -686,6 +699,13 @@ export default function HarnessDemo() {
                           <div key={event.id} role="alert">
                             The harness could not finish this turn.
                           </div>
+                        ) : event.type === 'turn_completed' &&
+                          !['completed', 'end_turn'].includes(
+                            event.status ?? '',
+                          ) ? (
+                          <div key={event.id} role="status">
+                            Turn ended · {event.status ?? 'unknown'}
+                          </div>
                         ) : [
                             'started',
                             'ready',
@@ -694,9 +714,11 @@ export default function HarnessDemo() {
                           ].includes(event.type) ? null : (
                           <div className="tool-card" key={event.id}>
                             <div className="tool-head">
-                              <span className="tool-name">{event.type}</span>
+                              <span className="tool-name">
+                                {event.tool || event.type.replaceAll('_', ' ')}
+                              </span>
                               <span className="tool-arg">
-                                {eventText(event)}
+                                {event.tool ? event.status : eventText(event)}
                               </span>
                             </div>
                           </div>

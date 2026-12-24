@@ -165,8 +165,21 @@ export function createCodexAdapter(session, sendLine, publish) {
       });
       return true;
     }
-    if (message.method === 'item/completed') {
-      completeMessage(message.params?.item, message.params?.turnId || activeTurnId);
+    if (message.method === 'item/completed' || message.method === 'item/started') {
+      const item = message.params?.item;
+      const turnId = message.params?.turnId || activeTurnId;
+      if (message.method === 'item/completed') completeMessage(item, turnId);
+      if (['commandExecution','fileChange','mcpToolCall','dynamicToolCall','webSearch','collabAgentToolCall'].includes(item?.type)) {
+        const started = message.method === 'item/started';
+        publish(session, started ? 'tool_started' : 'tool_update', {
+          itemId: item.id, turnId, tool: item.tool || item.type,
+          status: item.status || (started ? 'running' : 'completed'),
+        });
+      }
+      return true;
+    }
+    if (message.method === 'item/mcpToolCall/progress') {
+      publish(session, 'tool_update', {itemId: message.params.itemId, turnId: message.params.turnId, status: 'running'});
       return true;
     }
     if (message.method === 'turn/started') {

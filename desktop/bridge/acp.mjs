@@ -90,9 +90,9 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
         const content = update.content || {};
         if (content.type === 'text') publish(session, 'assistant_delta', { text: content.text || '' });
       } else if (kind === 'tool_call') {
-        publish(session, 'tool_started', { tool: update.title || update.kind || 'tool' });
+        publish(session, 'tool_started', { itemId: update.toolCallId, turnId: active, tool: update.title || update.kind || 'tool', status: update.status || 'running' });
       } else if (kind === 'tool_call_update') {
-        publish(session, 'tool_update', { status: update.status || null });
+        publish(session, 'tool_update', { itemId: update.toolCallId, turnId: active, status: update.status || 'running' });
       } else if (kind === 'plan') {
         publish(session, 'progress', { title: update.title || 'plan update' });
       } else {
