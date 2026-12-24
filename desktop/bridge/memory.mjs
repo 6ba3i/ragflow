@@ -114,10 +114,12 @@ export function createChatStore(home) {
     let stopped = false;
     return (event, turnId) => {
       if (stopped) return;
-      if (event.type === 'turn_completed' || event.type === 'terminal') {
-        if (!changed) return;
+      const modelChanged = event.type === 'models' && session.ready && session.savedModel &&
+        !session.context && !turnId && messages.length > 0;
+      if (modelChanged || event.type === 'turn_completed' || event.type === 'terminal') {
+        if (!changed && !modelChanged) return;
         changed = false;
-        const content = JSON.stringify({id, provider, createdAt, messages, nativeId: session.nativeId});
+        const content = JSON.stringify({id, provider, createdAt, messages, nativeId: session.nativeId, model: session.savedModel});
         writes = writes.then(async () => {
           await directory(root);
           await atomicWrite(path.join(root, id + '.json'), content);

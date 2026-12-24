@@ -55,7 +55,7 @@ fi
 if [ "$(uname -s)" = Linux ]; then
   bridge="$here/src-tauri/binaries/bridge"
   mkdir -p "$bridge/res"
-  cp "$here"/bridge/{acp,codex,mcp,memory,native,server}.mjs "$bridge/"
+  cp "$here"/bridge/{acp,claude,codex,mcp,memory,native,server}.mjs "$bridge/"
   cp "$here"/../internal/rag/res/{ner,synonym}.json "$bridge/res/"
 fi
 

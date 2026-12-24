@@ -85,7 +85,7 @@ try {
       RAGFLOW_BRIDGE_ALLOWED_HOSTS: '127.0.0.1:43190',
       RAGFLOW_BRIDGE_ALLOWED_ORIGINS: new URL(url).origin,
     });
-    for (const name of ['codex', 'codebuddy', 'dsh']) {
+    for (const name of ['codex', 'codebuddy', 'dsh', 'claude']) {
       process.env[`RAGFLOW_BRIDGE_${name.toUpperCase()}_BIN`] ||= executable(name);
     }
     bridge = await import('./server.mjs');

@@ -10,6 +10,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { URL } from 'node:url';
 import { promisify } from 'node:util';
+import { createClaudeAdapter } from './claude.mjs';
 import { createCodexAdapter } from './codex.mjs';
 import { createAcpAdapter } from './acp.mjs';
 
@@ -45,7 +46,7 @@ const LIMITS = Object.freeze({
   bodyBytes: 1 * 1024 * 1024,
 });
 
-const PROVIDERS = ['codex', 'codebuddy', 'dsh'];
+const PROVIDERS = ['codex', 'codebuddy', 'dsh', 'claude'];
 const sessions = new Map();
 const devices = new Map();
 const openChats = new Map();
@@ -87,6 +88,10 @@ function parseArgs(name, fallback) {
 }
 
 const commands = {
+  claude: {
+    executable: process.env.RAGFLOW_BRIDGE_CLAUDE_BIN || '',
+    args: parseArgs('RAGFLOW_BRIDGE_CLAUDE_ARGS', []),
+  },
   codex: {
     executable: process.env.RAGFLOW_BRIDGE_CODEX_BIN || '',
     args: parseArgs('RAGFLOW_BRIDGE_CODEX_ARGS', ['app-server']),
@@ -354,7 +359,7 @@ function failSession(session, reason) {
   stopSession(session);
 }
 
-function attachProcess(session) {
+function attachProcess(session, onClose) {
   const { child } = session;
   let stdoutBuffer = Buffer.alloc(0);
   child.stdin.on('error', () => failSession(session, 'provider input closed'));
@@ -389,7 +394,7 @@ function attachProcess(session) {
     if (session.stderrBytes > LIMITS.stderrBytes) failSession(session, 'diagnostic limit exceeded');
   });
   child.once('error', () => failSession(session, 'provider process failed to start'));
-  child.once('close', (code, signal) => finishSession(session, code === 0 ? 'completed' : 'failed', code, signal));
+  child.once('close', onClose);
 }
 
 function sessionEnvironment(session) {
@@ -404,6 +409,7 @@ function sessionEnvironment(session) {
     TMPDIR: tmp,
   };
   const variables = {
+    claude: ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL'],
     codex: ['CODEX_HOME', 'OPENAI_API_KEY'],
     codebuddy: ['CODEBUDDY_CONFIG_DIR', 'CODEBUDDY_AUTH_FILE_PATH', 'CODEBUDDY_API_KEY'],
     dsh: ['DSH_HOME', 'DSH_AGENTS_HOME', 'DEEPSEEK_API_KEY'],
@@ -457,6 +463,9 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
     throw new Error('Session context requires a local desktop bridge');
   }
   if (!PROVIDERS.includes(provider)) throw new Error('unsupported provider');
+  if (provider === 'claude' && chat?.nativeId && !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(chat.nativeId)) {
+    throw new Error('Invalid Claude session ID');
+  }
   const command = commands[provider];
   if (!await available(command)) throw new Error('Configure an executable absolute path for this provider');
   const session = {
@@ -482,6 +491,7 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
   if (saveChat) {
     session.chatId = chat?.id ?? session.id;
     session.resumeId = chat?.nativeId;
+    if (provider === 'claude' && typeof chat?.model === 'string') session.savedModel = chat.model;
     if (chat) session.context = savedContext(chat.messages);
     session.record = chats.recorder(session, chat, error => publish(session, 'error', { error }));
   }
@@ -507,17 +517,32 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
     await rmdir(session.root).catch(() => {});
     throw new Error("Session limit reached or service stopping");
   }
-  session.child = spawn(command.executable, command.args, {
-    cwd: session.root,
-    env,
-    shell: false,
-    detached: process.platform !== 'win32',
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  if (provider === 'codex') session.adapter = createCodexAdapter(session, sendLine, publish);
-  if (provider === 'codebuddy' || provider === 'dsh') {
-    session.adapter = createAcpAdapter(session, sendLine, publish, provider);
+  function launch(resumeId) {
+    if (provider === 'claude') session.adapter = createClaudeAdapter(session, sendLine, publish, failSession, resumeId);
+    else if (provider === 'codex') session.adapter = createCodexAdapter(session, sendLine, publish);
+    else session.adapter = createAcpAdapter(session, sendLine, publish, provider);
+    session.child = spawn(command.executable, command.args.concat(session.adapter.args ?? []), {
+      cwd: session.root,
+      env,
+      shell: false,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    session.child.once('spawn', () => {
+      if (session.finished || session.failing || session.stopping) return;
+      try { session.adapter.onSpawn(); }
+      catch { failSession(session, 'provider initialization failed'); }
+    });
+    attachProcess(session, (code, signal) => {
+      if (resumeId && session.adapter.missingSession && !session.stopping && !session.finished) {
+        session.adapter.close();
+        try { launch(); return; }
+        catch { publish(session, 'error', {error: 'Could not start a fresh Claude session.'}); }
+      }
+      finishSession(session, code === 0 ? 'completed' : 'failed', code, signal);
+    });
   }
+  launch(session.resumeId);
   session.closed = new Promise(resolve => { session.resolveClosed = resolve; });
   if (session.chatId) openChats.set(session.chatId, session);
   sessions.set(session.id, session);
@@ -525,12 +550,6 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
     if (!session.ready && !session.finished) failSession(session, 'provider readiness deadline exceeded');
   }, LIMITS.startMs);
   session.startTimer.unref();
-  session.child.once('spawn', () => {
-    if (session.finished || session.failing || session.stopping) return;
-    try { session.adapter.onSpawn(); }
-    catch { failSession(session, 'provider initialization failed'); }
-  });
-  attachProcess(session);
   expireDetached(session);
   publish(session, 'started', { provider });
   return session;
