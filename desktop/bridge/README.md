@@ -35,10 +35,10 @@ Run the existing Go desktop API separately for Knowledge and Models. Use `node d
 
 ## Continuing a saved chat
 
-Select a saved conversation in **Chats** to read it locally. Choose **Continue chat** to end the current idle chat and open the saved conversation in the composer with its original agent. Finish or cancel a running turn first. Follow-ups append to the same saved conversation. Only one window can write to a chat at a time.
+Select a saved conversation in **Chats** to open it directly in the composer with its original agent. This ends the current idle session and starts the selected harness without sending a message. If the agent is unavailable or the chat is already open elsewhere, you can still read the transcript and copy it to Memory. Finish or cancel a running turn first. Follow-ups append to the same saved conversation. Only one window can write to a chat at a time.
 
 - **Resumed** means the harness reopened its native session. Codex uses persistent threads for saved chats and calls `thread/resume`. ACP uses `session/resume` or `session/load` when advertised. The bridge displays the saved messages once and sends no transcript on native resume.
-- Older chats, chats with scoped MCP access and chats whose native session cannot be reopened use a fresh session. Check the box above the composer to include saved text with the first follow-up. Long conversations include only recent text, as indicated in the composer. The agent receives that text when you send. Files, prior tool state and permissions cannot be reconstructed from text.
+- Older chats, chats with scoped MCP access and chats whose native session cannot be reopened use a fresh session. The composer explains what **Send with history** or Enter will include with the first follow-up. Long conversations include only recent text, as indicated in the composer. The agent receives that text when you send. Files, prior tool state and permissions cannot be reconstructed from text.
 - If native resume fails, use **End chat** and reopen the saved conversation to retry. Opening or closing a chat alone leaves the saved transcript unchanged. A failed first turn using saved text leaves the prior snapshot intact.
 - Memory and Knowledge access from a previous chat expires when that session ends. Selections for a new chat remain pending when continuing a saved chat.
 

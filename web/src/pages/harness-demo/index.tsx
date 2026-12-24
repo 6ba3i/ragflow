@@ -7,7 +7,11 @@ import {
   type ReactNode,
 } from 'react';
 import dayjs from 'dayjs';
-import SavedChats, { type Chat, type Entry } from './saved-chats';
+import CopyTranscript, {
+  type Chat,
+  type Entry,
+  type ProviderName,
+} from './saved-chats';
 import {
   Dialog,
   DialogContent,
@@ -30,8 +34,6 @@ import { Input } from '@/components/ui/input';
 import { Routes } from '@/routes-base';
 import { NativeRequest, type NativeRequestEvent } from './native-request';
 import './styles.css';
-
-type ProviderName = 'codex' | 'codebuddy' | 'dsh';
 
 type Provider = {
   provider: ProviderName;
@@ -230,10 +232,10 @@ export default function HarnessDemo() {
   const [session, setSession] = useState<{ id: string; capability: string }>();
   const sessionId = session?.capability === capability ? session.id : '';
   const [chatId, setChatId] = useState('');
-  const [shareHistory, setShareHistory] = useState(false);
   const [events, setEvents] = useState<BridgeEvent[]>([]);
   const [busy, setBusy] = useState(false);
   const chatScroll = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
   const cursor = useRef(0);
   const activeInput = useRef<AbortController | null>(null);
   const [sending, setSending] = useState(false);
@@ -255,12 +257,7 @@ export default function HarnessDemo() {
     startup?.context &&
     !events.some((row) => row.type === 'turn_completed');
   const [message, setMessage] = useState('');
-  const canSend =
-    ready &&
-    !busy &&
-    !working &&
-    !!message.trim() &&
-    (!needsHistory || shareHistory);
+  const canSend = ready && !busy && !working && !!message.trim();
   const [error, setError] = useState('');
   const [memoryIds, setMemoryIds] = useState<string[]>([]);
   const [datasetText, setDatasetText] = useState('');
@@ -269,8 +266,7 @@ export default function HarnessDemo() {
   const [choosing, setChoosing] = useState(false);
   const [history, setHistory] = useState<Entry[]>();
   const [historyError, setHistoryError] = useState('');
-  const [historyId, setHistoryId] = useState('');
-  const [openError, setOpenError] = useState('');
+  const savedChat = bridge?.local && history?.find((row) => row.id === chatId);
   const [historyVersion, setHistoryVersion] = useState(0);
   const [memoryRefresh, setMemoryRefresh] = useState(0);
   const [memoryVisited, setMemoryVisited] = useState(false);
@@ -380,7 +376,6 @@ export default function HarnessDemo() {
         if (lastCapability.current && lastCapability.current !== capability) {
           setSession(undefined);
           setChatId('');
-          setHistoryId('');
           setTurnActive(false);
           setStreamError('');
           cursor.current = 0;
@@ -419,7 +414,11 @@ export default function HarnessDemo() {
   useEffect(() => {
     const element = chatScroll.current;
     if (element) element.scrollTop = element.scrollHeight;
-  }, [events, view, historyId]);
+  }, [events, view, busy]);
+
+  useEffect(() => {
+    if (ready) composer.current?.focus();
+  }, [ready]);
 
   useEffect(() => {
     if (!sessionId || !capability) return;
@@ -480,83 +479,69 @@ export default function HarnessDemo() {
     return true;
   }
 
-  function showChat(id: string) {
-    setOpenError('');
-    setHistoryId(id);
+  async function endChat() {
+    setBusy(true);
+    await closeSession();
+    setBusy(false);
   }
 
-  function continueChat() {
-    void startSession({ savedId: historyId });
-  }
-
-  async function startSession(target: { savedId: string } | ProviderName) {
+  async function startSession(target: Entry | ProviderName) {
     if (!canSwitch || !bridge) return;
-    const savedId = typeof target === 'string' ? undefined : target.savedId;
     setChoosing(false);
-    setOpenError('');
     setBusy(true);
     setError('');
     if (!(await closeSession())) {
-      setOpenError('Could not end the current chat. Reconnect and try again.');
       setBusy(false);
       return;
     }
     setView('home');
     try {
-      let id: string;
-      let provider: ProviderName;
-      let previous: BridgeEvent[] = [];
-      if (typeof target !== 'string') {
-        const result = await bridgeRequest<{
-          sessionId: string;
-          provider: ProviderName;
-          messages: Chat['messages'];
-        }>(`/v1/chats/${savedId}/resume`, { method: 'POST' });
-        provider = result.provider;
-        id = result.sessionId;
-        previous = result.messages.map(({ id, role, text }) => ({
-          id,
-          text,
-          type: role === 'user' ? 'user_message' : 'assistant_message',
-        }));
-      } else {
-        provider = target;
-        const result = await bridgeRequest<{ sessionId: string }>(
+      if (typeof target === 'string') {
+        const { sessionId } = await bridgeRequest<{ sessionId: string }>(
           '/v1/sessions',
           {
             method: 'POST',
             body: JSON.stringify({
-              provider,
+              provider: target,
               ...(bridge.local && { memoryIds, datasetIds, saveChat }),
             }),
           },
         );
-        id = result.sessionId;
+        setEvents([]);
+        setSelectedProvider(target);
+        setChatId(sessionId);
+        setSession({ id: sessionId, capability });
         setMemoryIds([]);
         setDatasetText('');
-      }
-      setHistoryId('');
-      setEvents(previous);
-      setModels(undefined);
-      setShareHistory(false);
-      setMessage('');
-      setSelectedProvider(provider);
-      setChatId(savedId ?? id);
-      setSession({ id, capability });
-      setHistoryVersion((n) => n + 1);
-    } catch (cause) {
-      const reason =
-        cause instanceof Error ? cause.message : 'Session start failed';
-      if (savedId) {
-        setOpenError(
-          reason === 'Unknown chat action'
-            ? 'Update the running bridge to continue saved chats.'
-            : reason,
-        );
       } else {
-        setHistoryId('');
-        setError(reason);
+        const path = '/v1/chats/' + target.id;
+        let chat: Chat;
+        try {
+          chat = await bridgeRequest<Chat>(path + '/resume', {
+            method: 'POST',
+          });
+        } catch (cause) {
+          // Keep the transcript accessible when the agent is offline or open elsewhere.
+          chat = await bridgeRequest<Chat>(path);
+          setError(
+            cause instanceof Error ? cause.message : 'Could not resume chat.',
+          );
+        }
+        setEvents(
+          chat.messages.map(({ id, role, text }) => ({
+            id,
+            text,
+            type: role === 'user' ? 'user_message' : 'assistant_message',
+          })),
+        );
+        setSelectedProvider(chat.provider);
+        setChatId(target.id);
+        if (chat.sessionId) setSession({ id: chat.sessionId, capability });
       }
+      setModels(undefined);
+      setMessage('');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not open chat.');
     } finally {
       setBusy(false);
     }
@@ -668,7 +653,7 @@ export default function HarnessDemo() {
         headers: { ...authorization, Origin: window.location.origin },
         body: JSON.stringify({
           message: sent,
-          includeHistory: Boolean(needsHistory && shareHistory),
+          includeHistory: Boolean(needsHistory),
         }),
         signal: controller.signal,
       });
@@ -793,16 +778,8 @@ export default function HarnessDemo() {
                     </button>
                   </div>
                   <div className="convo-scroll">
-                    {(sessionId ||
-                      (events.length > 0 &&
-                        !history?.some((row) => row.id === chatId))) && (
-                      <button
-                        className={
-                          historyId ? 'convo-item' : 'convo-item active'
-                        }
-                        disabled={busy}
-                        onClick={() => showChat('')}
-                      >
+                    {(sessionId || (events.length > 0 && !savedChat)) && (
+                      <div className="convo-item active" aria-current="true">
                         <span className="convo-body">
                           <span className="convo-title">
                             {events.find((row) => row.type === 'user_message')
@@ -813,7 +790,7 @@ export default function HarnessDemo() {
                             {providerLabels[selectedProvider]}
                           </span>
                         </span>
-                      </button>
+                      </div>
                     )}
                     {bridge?.local ? (
                       <>
@@ -833,21 +810,24 @@ export default function HarnessDemo() {
                             <button
                               key={row.id}
                               className={
-                                historyId === row.id
+                                chatId === row.id
                                   ? 'convo-item active'
                                   : 'convo-item'
                               }
-                              disabled={busy}
-                              onClick={() => showChat(row.id)}
+                              disabled={!canSwitch}
+                              title={
+                                turnActive
+                                  ? 'Finish or cancel the current turn first'
+                                  : row.title
+                              }
+                              onClick={() => void startSession(row)}
                             >
                               <span className="convo-body">
                                 <span className="convo-title">
                                   {row.title || 'Saved chat'}
                                 </span>
                                 <span className="convo-snippet">
-                                  {providerLabels[
-                                    row.provider as ProviderName
-                                  ] || row.provider}{' '}
+                                  {providerLabels[row.provider] || row.provider}{' '}
                                   ·{' '}
                                   {dayjs(row.createdAt).format('MMM D, HH:mm')}
                                 </span>
@@ -864,19 +844,13 @@ export default function HarnessDemo() {
                     )}
                   </div>
                 </aside>
-                {historyId && bridge?.local ? (
-                  <SavedChats
-                    key={historyId}
-                    id={historyId}
-                    request={bridgeRequest}
-                    onBack={() => showChat('')}
-                    onContinue={continueChat}
-                    canContinue={canSwitch}
-                    opening={busy}
-                    hasSession={!!sessionId}
-                    openError={openError}
-                    onCompiled={() => setMemoryRefresh((n) => n + 1)}
-                  />
+                {busy ? (
+                  <div
+                    className="chat-pane items-center justify-center"
+                    role="status"
+                  >
+                    Updating chat…
+                  </div>
                 ) : (
                   <>
                     <div className="chat-pane">
@@ -895,12 +869,16 @@ export default function HarnessDemo() {
                             </div>
                           </div>
                         </div>
+                        {savedChat && (
+                          <CopyTranscript
+                            key={chatId}
+                            id={chatId}
+                            request={bridgeRequest}
+                            onCompiled={() => setMemoryRefresh((n) => n + 1)}
+                          />
+                        )}
                         {sessionId && (
-                          <button
-                            className="btn ghost sm"
-                            disabled={busy}
-                            onClick={() => void closeSession()}
-                          >
+                          <button className="btn ghost sm" onClick={endChat}>
                             End chat
                           </button>
                         )}
@@ -910,7 +888,7 @@ export default function HarnessDemo() {
                       </div>
                       <div className="chat-scroll" ref={chatScroll}>
                         <div className="chat-thread">
-                          {!sessionId && !busy && !events.length && (
+                          {!sessionId && !events.length && (
                             <div className="placeholder-card">
                               <div className="eyebrow">Home / Chat</div>
                               <h2>Start a harness conversation</h2>
@@ -1019,30 +997,26 @@ export default function HarnessDemo() {
                       <div className="composer-wrap">
                         <div className="composer">
                           {needsHistory && (
-                            <div className="view-sub mb-2">
-                              <p role="status">
-                                {startup.resumeFailed
-                                  ? 'The harness could not resume this session. End chat and reopen it to retry, or continue with saved text.'
-                                  : 'This chat needs a new harness session.'}
-                              </p>
-                              <label className="flex items-center gap-2">
-                                <Checkbox
-                                  className="border-slate-500 data-[state=checked]:border-slate-800 data-[state=checked]:text-slate-900"
-                                  checked={shareHistory}
-                                  onCheckedChange={(value) =>
-                                    setShareHistory(value === true)
-                                  }
-                                />
-                                Include{' '}
-                                {startup.context === 'recent'
-                                  ? 'only the most recent saved text'
-                                  : 'the saved conversation'}{' '}
-                                with my next message to{' '}
-                                {providerLabels[selectedProvider]}
-                              </label>
-                            </div>
+                            <p
+                              className="view-sub mb-2"
+                              id="history-notice"
+                              role="status"
+                            >
+                              {startup.resumeFailed &&
+                                'The original session could not be resumed. '}
+                              Your first message will include{' '}
+                              {startup.context === 'recent'
+                                ? 'recent saved text'
+                                : 'this saved conversation'}{' '}
+                              for {providerLabels[selectedProvider]} in a new
+                              session.
+                            </p>
                           )}
                           <textarea
+                            ref={composer}
+                            aria-describedby={
+                              needsHistory ? 'history-notice' : undefined
+                            }
                             rows={2}
                             value={message}
                             onChange={(event) => setMessage(event.target.value)}
@@ -1053,7 +1027,7 @@ export default function HarnessDemo() {
                               }
                             }}
                             placeholder={`Message ${providerLabels[selectedProvider]}…`}
-                            disabled={!ready || busy}
+                            disabled={!ready}
                           />
                           <div className="composer-foot">
                             <div className="composer-left">
@@ -1102,7 +1076,7 @@ export default function HarnessDemo() {
                                 disabled={!canSend}
                                 onClick={() => void sendMessage()}
                               >
-                                Send
+                                {needsHistory ? 'Send with history' : 'Send'}
                               </button>
                             </div>
                           </div>
