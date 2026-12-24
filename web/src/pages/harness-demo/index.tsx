@@ -16,6 +16,7 @@ import {
   Layers3,
   MessageSquare,
 } from 'lucide-react';
+import { Input } from '@/components/ui/input';
 import { Routes } from '@/routes-base';
 import { NativeRequest, type NativeRequestEvent } from './native-request';
 import './styles.css';
@@ -225,6 +226,8 @@ export default function HarnessDemo() {
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [memoryIds, setMemoryIds] = useState<string[]>([]);
+  const [datasetText, setDatasetText] = useState('');
+  const datasetIds = [...new Set(datasetText.split(/[,\s]+/).filter(Boolean))];
   const [memoryVisited, setMemoryVisited] = useState(false);
 
   const authorization = useMemo(
@@ -401,9 +404,14 @@ export default function HarnessDemo() {
       const result = await request<{ sessionId: string }>('/v1/sessions', {
         method: 'POST',
         headers: { ...authorization, Origin: window.location.origin },
-        body: JSON.stringify({ provider }),
+        body: JSON.stringify({
+          provider,
+          ...(bridge?.local && { memoryIds, datasetIds }),
+        }),
       });
       setSession({ id: result.sessionId, capability });
+      setMemoryIds([]);
+      setDatasetText('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Session start failed');
     } finally {
@@ -765,8 +773,7 @@ export default function HarnessDemo() {
                             Open Memory
                           </button>
                           <span className="composer-hint">
-                            Native protocol events · approvals remain with the
-                            harness
+                            Review native requests in chat
                           </span>
                         </div>
                         <div>
@@ -907,6 +914,15 @@ export default function HarnessDemo() {
                         ))}
                       </div>
                     )}
+                    {bridge?.local && (
+                      <button
+                        className="btn ghost"
+                        onClick={() => setView('mcp')}
+                      >
+                        Next chat · {memoryIds.length} Memory pages ·{' '}
+                        {datasetIds.length} datasets
+                      </button>
+                    )}
                     <div className="section-row">
                       <h3 className="section-title">Installed harnesses</h3>
                       <span className="section-sub">
@@ -1042,8 +1058,8 @@ export default function HarnessDemo() {
                           <div>
                             <b>Respect ownership</b>
                             <p>
-                              Credentials and native permission decisions stay
-                              with the harness.
+                              Sign in through the harness. Review each supported
+                              action in chat.
                             </p>
                           </div>
                         </div>
@@ -1096,24 +1112,57 @@ export default function HarnessDemo() {
             <section className="screen active">
               <div className="screen-body share-scroll">
                 <div className="share-head">
-                  <div>
-                    <div className="eyebrow">Integrations / MCP</div>
-                    <h1 className="view-title">MCP</h1>
-                    <p className="view-sub">
-                      MCP exposure is a separate integration surface. The first
-                      demo keeps provider chat and Memory file access
-                      independent.
+                  <h1 className="view-title">MCP · Next chat</h1>
+                </div>
+                {bridge?.local ? (
+                  <div className="card space-y-4">
+                    <p>
+                      Allow the next harness to read selected pages and search
+                      selected datasets. Results can reach its model. Knowledge
+                      searches may use your configured embedding provider.
                     </p>
+                    <p className="break-all">
+                      Memory pages · {memoryIds.join(', ') || 'None selected'}
+                    </p>
+                    <button className="btn ghost" onClick={openMemory}>
+                      Select pages in Memory
+                    </button>
+                    <label className="block">
+                      Knowledge dataset IDs
+                      <Input
+                        value={datasetText}
+                        onChange={(event) => setDatasetText(event.target.value)}
+                        placeholder="Separate IDs with a comma or space"
+                      />
+                    </label>
+                    <button className="btn ghost" onClick={openKnowledge}>
+                      Open Knowledge
+                    </button>
+                    <p className="view-sub">
+                      Selections clear when a session starts. End that chat to
+                      withdraw access. Native tool support varies by harness.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        className="btn ghost"
+                        onClick={() => {
+                          setMemoryIds([]);
+                          setDatasetText('');
+                        }}
+                      >
+                        Clear selection
+                      </button>
+                      <button
+                        className="btn primary"
+                        onClick={() => setView('harnesses')}
+                      >
+                        Choose harness
+                      </button>
+                    </div>
                   </div>
-                </div>
-                <div className="placeholder-card">
-                  <h2>Memory MCP is the next integration slice</h2>
-                  <p>
-                    Harness lifecycle and native chat are currently connected
-                    through the local bridge. Provider-specific MCP
-                    configuration remains unimplemented.
-                  </p>
-                </div>
+                ) : (
+                  <p>Connect from the local desktop to share context.</p>
+                )}
               </div>
             </section>
           )}
