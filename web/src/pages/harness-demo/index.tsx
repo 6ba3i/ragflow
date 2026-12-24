@@ -17,6 +17,7 @@ import {
   MessageSquare,
 } from 'lucide-react';
 import { Routes } from '@/routes-base';
+import { NativeRequest, type NativeRequestEvent } from './native-request';
 import './styles.css';
 
 type ProviderName = 'codex' | 'codebuddy' | 'dsh';
@@ -27,7 +28,7 @@ type Provider = {
   available: boolean;
 };
 
-type BridgeEvent = {
+type BridgeEvent = NativeRequestEvent & {
   id: string;
   type: string;
   provider?: string;
@@ -91,6 +92,16 @@ function eventText(event?: BridgeEvent) {
 function appendEvent(events: BridgeEvent[], event: BridgeEvent) {
   if (event.type === 'protocol_event' || event.type === 'native_thread_started')
     return events;
+  if (event.type === 'request_resolved') {
+    return events.map((row) =>
+      row.requestId === event.requestId ? event : row,
+    );
+  }
+  if (['cancel_requested', 'turn_completed', 'terminal'].includes(event.type)) {
+    events = events.filter(
+      (row) => !['approval_request', 'user_input_request'].includes(row.type),
+    );
+  }
   const last = events.at(-1);
   if (
     event.type === 'turn_completed' &&
@@ -384,6 +395,15 @@ export default function HarnessDemo() {
     }
   }
 
+  async function respond(path: string, body: object) {
+    if (!sessionId) throw new Error('Session disconnected');
+    await request(`/v1/sessions/${sessionId}/${path}`, {
+      method: 'POST',
+      headers: authorization,
+      body: JSON.stringify(body),
+    });
+  }
+
   async function cancel() {
     if (!sessionId) return;
     await request(`/v1/sessions/${sessionId}/cancel`, {
@@ -565,7 +585,14 @@ export default function HarnessDemo() {
                         </div>
                       )}
                       {events.map((event) =>
-                        event.type === 'assistant_message' ? (
+                        event.type === 'approval_request' ||
+                        event.type === 'user_input_request' ? (
+                          <NativeRequest
+                            key={event.id}
+                            event={event}
+                            respond={respond}
+                          />
+                        ) : event.type === 'assistant_message' ? (
                           <div className="msg" key={event.id}>
                             <div className="msg-avatar tone-blue">
                               {providerInitials[selectedProvider]}
