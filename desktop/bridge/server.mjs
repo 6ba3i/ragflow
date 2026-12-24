@@ -463,8 +463,9 @@ async function handle(req, res) {
         res.write(`id: ${event.id}\ndata: ${encoded}\n\n`);
       }
     }
+    if (session.finished) return res.end();
     session.streams.add(res);
-    req.on('close', () => session.streams.delete(res));
+    res.on('close', () => session.streams.delete(res));
     return;
   }
   if (req.method === 'GET' && parts.length === 3) {

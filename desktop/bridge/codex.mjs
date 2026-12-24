@@ -24,6 +24,7 @@ export function createCodexAdapter(session, sendLine, publish) {
   let initialized = false;
   let threadId = null;
   let activeTurnId = null;
+  const completedMessages = new Set();
   let ready = false;
   const requests = new Map();
 
@@ -100,6 +101,12 @@ export function createCodexAdapter(session, sendLine, publish) {
     });
   }
 
+  function completeMessage(item, turnId) {
+    if (item?.type !== 'agentMessage' || !item.text || completedMessages.has(item.id)) return;
+    completedMessages.add(item.id);
+    publish(session, 'assistant_message', { text: item.text, itemId: item.id, turnId });
+  }
+
   function handle(message) {
     if (!message || typeof message !== 'object') return true;
     if (message.id !== undefined && (message.result !== undefined || message.error !== undefined)) {
@@ -129,16 +136,24 @@ export function createCodexAdapter(session, sendLine, publish) {
       });
       return true;
     }
+    if (message.method === 'item/completed') {
+      completeMessage(message.params?.item, message.params?.turnId || activeTurnId);
+      return true;
+    }
     if (message.method === 'turn/started') {
+      completedMessages.clear();
       activeTurnId = message.params?.turn?.id || null;
       publish(session, 'turn_started', { turnId: activeTurnId });
       return true;
     }
     if (message.method === 'turn/completed') {
-      const completedTurnId = message.params?.turn?.id || activeTurnId;
+      const turn = message.params?.turn;
+      const turnId = turn?.id || activeTurnId;
+      for (const item of turn?.items || []) completeMessage(item, turnId);
       publish(session, 'turn_completed', {
-        turnId: completedTurnId,
-        status: message.params?.turn?.status || null,
+        turnId,
+        status: turn?.status,
+        error: turn?.error ? safeProviderError(turn) : undefined,
       });
       activeTurnId = null;
       return true;

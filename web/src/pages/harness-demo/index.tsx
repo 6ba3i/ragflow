@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -33,8 +34,10 @@ type BridgeEvent = {
   text?: string;
   error?: string | { message?: string };
   reason?: string;
-  nativeSessionId?: string;
-  capabilities?: Record<string, boolean>;
+  itemId?: string;
+  status?: string;
+  title?: string;
+  tool?: string;
 };
 
 type MemoryDocument = {
@@ -70,16 +73,54 @@ const providerInitials: Record<ProviderName, string> = {
   dsh: 'DS',
 };
 
-function eventText(event: BridgeEvent) {
+function eventText(event?: BridgeEvent) {
+  if (!event) return '';
   if (typeof event.error === 'string') return event.error;
   if (event.error?.message) return event.error.message;
   return (
     event.text ||
+    event.tool ||
+    event.title ||
     event.reason ||
-    event.nativeSessionId ||
-    (event.capabilities && 'Native session ready') ||
-    'Event received'
+    event.status ||
+    ''
   );
+}
+
+function appendEvent(events: BridgeEvent[], event: BridgeEvent) {
+  if (event.type === 'protocol_event' || event.type === 'native_thread_started')
+    return events;
+  const last = events.at(-1);
+  if (
+    event.type === 'turn_completed' &&
+    event.error &&
+    last?.type === 'provider_error' &&
+    eventText(last) === eventText(event)
+  ) {
+    return [...events.slice(0, -1), event];
+  }
+  if (event.type === 'assistant_message' || event.type === 'assistant_delta') {
+    const index = event.itemId
+      ? events.findIndex(
+          (row) =>
+            row.itemId === event.itemId && row.type === 'assistant_message',
+        )
+      : last?.type === 'assistant_message'
+        ? events.length - 1
+        : -1;
+    if (index >= 0) {
+      const current = events[index];
+      const text =
+        event.type === 'assistant_message'
+          ? event.text
+          : (current.text ?? '') + event.text;
+      const updated = events.slice();
+      updated[index] = { ...current, text };
+      return updated;
+    }
+    return [...events, { ...event, type: 'assistant_message' }];
+  }
+  return [...events, event];
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -141,8 +182,15 @@ export default function HarnessDemo() {
   const [session, setSession] = useState<{ id: string; capability: string }>();
   const sessionId = session?.capability === capability ? session.id : '';
   const [events, setEvents] = useState<BridgeEvent[]>([]);
-  const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const chatScroll = useRef<HTMLDivElement>(null);
+  const ready =
+    !!sessionId &&
+    events.some((row) => row.type === 'ready') &&
+    events.at(-1)?.type !== 'terminal';
+  const [turnActive, setTurnActive] = useState(false);
+  const working = ready && (busy || turnActive);
+  const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [memory, setMemory] = useState<MemoryDocument>({
     path: 'MEMORY.md',
@@ -231,9 +279,32 @@ export default function HarnessDemo() {
     setView('memory');
   }
 
+  useEffect(() => {
+    const element = chatScroll.current;
+    if (element) element.scrollTop = element.scrollHeight;
+  }, [events, view]);
+
+  useEffect(() => {
+    if (!session) return;
+    const controller = new AbortController();
+    void consumeEvents(session.id, session.capability, controller.signal).catch(
+      (cause) => {
+        if (!controller.signal.aborted) {
+          setError(
+            cause instanceof Error ? cause.message : 'Event stream failed',
+          );
+          setSession(undefined);
+        }
+      },
+    );
+    return () => controller.abort();
+  }, [session]);
+
   async function startSession(provider = selectedProvider) {
     setBusy(true);
     setError('');
+    setSession(undefined);
+    setTurnActive(false);
     setEvents([]);
     setView('home');
     setSelectedProvider(provider);
@@ -244,11 +315,6 @@ export default function HarnessDemo() {
         body: JSON.stringify({ provider }),
       });
       setSession({ id: result.sessionId, capability });
-      void consumeEvents(result.sessionId, capability).catch((cause) => {
-        setError(
-          cause instanceof Error ? cause.message : 'Event stream failed',
-        );
-      });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Session start failed');
     } finally {
@@ -256,8 +322,9 @@ export default function HarnessDemo() {
     }
   }
 
-  async function consumeEvents(id: string, token: string) {
+  async function consumeEvents(id: string, token: string, signal: AbortSignal) {
     const response = await fetch(`${bridgeUrl}/v1/sessions/${id}/events`, {
+      signal,
       headers: {
         Authorization: `Bearer ${token}`,
         Origin: window.location.origin,
@@ -277,17 +344,18 @@ export default function HarnessDemo() {
         const data = record
           .split('\n')
           .find((line) => line.startsWith('data: '));
-        if (data)
-          setEvents((current) => [
-            ...current,
-            JSON.parse(data.slice(6)) as BridgeEvent,
-          ]);
+        if (!data || signal.aborted) continue;
+        const event = JSON.parse(data.slice(6)) as BridgeEvent;
+        if (event.type === 'turn_started') setTurnActive(true);
+        if (event.type === 'turn_completed' || event.type === 'terminal')
+          setTurnActive(false);
+        setEvents((current) => appendEvent(current, event));
       }
     }
   }
 
   async function sendMessage() {
-    if (!sessionId || !message.trim()) return;
+    if (!ready || working || !message.trim()) return;
     const sent = message.trim();
     setEvents((current) => [
       ...current,
@@ -433,7 +501,8 @@ export default function HarnessDemo() {
                     <span>Harness chats</span>
                     <button
                       className="btn ghost sm"
-                      onClick={() => setEvents([])}
+                      disabled={busy}
+                      onClick={() => setView('harnesses')}
                     >
                       + New
                     </button>
@@ -475,9 +544,9 @@ export default function HarnessDemo() {
                       <span className="dot on" /> Memory · Markdown vault
                     </button>
                   </div>
-                  <div className="chat-scroll">
+                  <div className="chat-scroll" ref={chatScroll}>
                     <div className="chat-thread">
-                      {!events.length && (
+                      {!sessionId && !busy && !events.length && (
                         <div className="placeholder-card">
                           <div className="eyebrow">Home / Chat</div>
                           <h2>Start a harness conversation</h2>
@@ -495,13 +564,15 @@ export default function HarnessDemo() {
                         </div>
                       )}
                       {events.map((event) =>
-                        event.type === 'assistant_delta' ? (
+                        event.type === 'assistant_message' ? (
                           <div className="msg" key={event.id}>
                             <div className="msg-avatar tone-blue">
                               {providerInitials[selectedProvider]}
                             </div>
                             <div className="msg-content">
-                              <p>{eventText(event)}</p>
+                              <p className="whitespace-pre-wrap break-words">
+                                {event.text}
+                              </p>
                             </div>
                           </div>
                         ) : event.type === 'user_message' ? (
@@ -510,7 +581,21 @@ export default function HarnessDemo() {
                               {eventText(event)}
                             </div>
                           </div>
-                        ) : (
+                        ) : event.error ? (
+                          <div key={event.id} className="view-sub" role="alert">
+                            {eventText(event)}
+                          </div>
+                        ) : event.type === 'turn_completed' &&
+                          event.status === 'failed' ? (
+                          <div key={event.id} role="alert">
+                            The harness could not finish this turn.
+                          </div>
+                        ) : [
+                            'started',
+                            'ready',
+                            'turn_started',
+                            'turn_completed',
+                          ].includes(event.type) ? null : (
                           <div className="tool-card" key={event.id}>
                             <div className="tool-head">
                               <span className="tool-name">{event.type}</span>
@@ -520,6 +605,27 @@ export default function HarnessDemo() {
                             </div>
                           </div>
                         ),
+                      )}
+                      {sessionId &&
+                        !ready &&
+                        events.at(-1)?.type === 'started' && (
+                          <p className="view-sub" role="status">
+                            Starting {providerLabels[selectedProvider]}…
+                          </p>
+                        )}
+                      {ready &&
+                        !events.some(
+                          (event) => event.type === 'user_message',
+                        ) && (
+                          <p className="view-sub" role="status">
+                            {providerLabels[selectedProvider]} is ready. Send a
+                            message to begin.
+                          </p>
+                        )}
+                      {working && (
+                        <p className="view-sub" role="status">
+                          Waiting for {providerLabels[selectedProvider]}…
+                        </p>
                       )}
                     </div>
                   </div>
@@ -536,7 +642,7 @@ export default function HarnessDemo() {
                           }
                         }}
                         placeholder={`Message ${providerLabels[selectedProvider]}…`}
-                        disabled={!sessionId}
+                        disabled={!ready}
                       />
                       <div className="composer-foot">
                         <div className="composer-left">
@@ -554,14 +660,14 @@ export default function HarnessDemo() {
                         <div>
                           <button
                             className="btn ghost sm"
-                            disabled={!sessionId}
+                            disabled={!working}
                             onClick={() => void cancel()}
                           >
                             Cancel
                           </button>{' '}
                           <button
                             className="btn primary sm"
-                            disabled={!sessionId || busy || !message.trim()}
+                            disabled={!ready || working || !message.trim()}
                             onClick={() => void sendMessage()}
                           >
                             Send
@@ -569,7 +675,7 @@ export default function HarnessDemo() {
                         </div>
                       </div>
                     </div>
-                    {error && (
+                    {error && eventText(events.at(-1)) !== error && (
                       <div
                         className="info-note"
                         style={{ margin: '8px auto 0', maxWidth: 720 }}
@@ -588,7 +694,7 @@ export default function HarnessDemo() {
                         <span
                           className={`status-dot ${sessionId ? 'on' : 'off'}`}
                         />{' '}
-                        {sessionId ? 'Running' : 'Idle'}
+                        {working ? 'Working' : ready ? 'Ready' : 'Idle'}
                       </b>
                     </div>
                     <div className="server-row">
