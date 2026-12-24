@@ -215,6 +215,11 @@ async function writeMemory(content) {
 }
 
 function publish(session, type, data = {}) {
+  if (type === 'turn_completed' || type === 'terminal') {
+    clearTimeout(session.cancelTimer);
+    session.cancelTimer = null;
+    session.turn = null;
+  }
   if (type === 'turn_completed' || type === 'terminal' || type === 'cancel_requested') {
     for (const [requestId, pending] of session.pendingApprovals) {
       clearTimeout(pending.timer);
@@ -419,24 +424,21 @@ function sendLine(session, payload) {
   session.child.stdin.write(line);
 }
 
-function cancelSession(session, { terminate = false } = {}) {
-  if (session.finished) return;
+function cancelSession(session) {
+  if (session.finished || !session.turn || session.cancelTimer) return;
+  const turn = session.turn;
   publish(session, 'cancel_requested');
-  if (!terminate && session.adapter?.cancel()) {
-    session.cancelTimer = setTimeout(() => {
-      if (!session.finished && session.adapter?.activeTurnId) failSession(session, 'cancellation deadline exceeded');
-    }, LIMITS.cancelMs);
-    session.cancelTimer.unref();
-    return;
-  }
-  terminateProcess(session, 'SIGINT');
-  setTimeout(() => {
-    if (!session.finished) terminateProcess(session, 'SIGTERM');
-  }, LIMITS.cancelMs).unref();
+  session.adapter.cancel();
+  session.cancelTimer = setTimeout(() => {
+    if (!session.finished && session.turn === turn) failSession(session, 'cancellation deadline exceeded');
+  }, LIMITS.cancelMs);
+  session.cancelTimer.unref();
 }
 
 function stopSession(session) {
-  cancelSession(session, { terminate: true });
+  if (session.finished) return;
+  terminateProcess(session, 'SIGTERM');
+  setTimeout(() => terminateProcess(session, 'SIGKILL'), LIMITS.shutdownMs).unref();
 }
 
 async function handle(req, res) {
@@ -531,8 +533,18 @@ async function handle(req, res) {
   if (req.method === 'POST' && parts[3] === 'input') {
     try {
       const body = await readBody(req);
-      if (session.adapter?.input) await session.adapter.input(body.message ?? body);
-      else sendLine(session, body.message ?? body);
+      if (!session.ready || session.finished || session.failing || session.turn) {
+        return json(res, 409, { error: 'Session is not idle and ready' });
+      }
+      if (typeof body.message !== 'string' || !body.message.trim()) throw new Error('Message required');
+      const turn = opaqueId('turn');
+      session.turn = turn;
+      try {
+        await session.adapter.input(body.message);
+      } catch (error) {
+        if (session.turn === turn) publish(session, 'turn_completed', { status: 'failed' });
+        throw error;
+      }
       return noContent(res);
     } catch (error) {
       return json(res, 400, { error: error.message });
@@ -578,7 +590,7 @@ const server = http.createServer((req, res) => {
 async function shutdown() {
   if (stopping) return;
   stopping = true;
-  for (const session of sessions.values()) cancelSession(session);
+  for (const session of sessions.values()) stopSession(session);
   await new Promise((resolve) => server.close(resolve));
 }
 

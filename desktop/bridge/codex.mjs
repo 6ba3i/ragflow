@@ -24,6 +24,18 @@ export function createCodexAdapter(session, sendLine, publish) {
   let initialized = false;
   let threadId = null;
   let activeTurnId = null;
+  let starting = false;
+  let cancelPending = false;
+
+  function interrupt() {
+    if (!activeTurnId) {
+      cancelPending = starting;
+      return starting;
+    }
+    cancelPending = false;
+    request('turn/interrupt', { threadId, turnId: activeTurnId }).catch(() => {});
+    return true;
+  }
   const completedMessages = new Set();
   let ready = false;
   const requests = new Map();
@@ -161,11 +173,15 @@ export function createCodexAdapter(session, sendLine, publish) {
       completedMessages.clear();
       activeTurnId = message.params?.turn?.id || null;
       publish(session, 'turn_started', { turnId: activeTurnId });
+      if (cancelPending) interrupt();
       return true;
     }
     if (message.method === 'turn/completed') {
       const turn = message.params?.turn;
       const turnId = turn?.id || activeTurnId;
+      if (activeTurnId && activeTurnId !== turnId) return true;
+      starting = false;
+      cancelPending = false;
       for (const item of turn?.items || []) completeMessage(item, turnId);
       publish(session, 'turn_completed', {
         turnId,
@@ -208,14 +224,22 @@ export function createCodexAdapter(session, sendLine, publish) {
     handle,
     async input(value) {
       if (!ready || !threadId) throw new Error('Codex session is not ready');
+      if (activeTurnId || starting) throw new Error('Turn already active');
       const input = [textInput(value)];
-      const result = await request('turn/start', { threadId, input });
-      activeTurnId = result.turn?.id || activeTurnId;
+      starting = true;
+      try {
+        const result = await request('turn/start', { threadId, input });
+        if (starting && !activeTurnId) {
+          activeTurnId = result.turn.id;
+          if (cancelPending) interrupt();
+        }
+      } finally {
+        starting = false;
+        cancelPending = false;
+      }
     },
     cancel() {
-      if (!initialized || !threadId || !activeTurnId) return false;
-      request('turn/interrupt', { threadId, turnId: activeTurnId }).catch(() => {});
-      return true;
+      return initialized && threadId && interrupt();
     },
   };
 }

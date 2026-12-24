@@ -14,7 +14,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
   let nextId = 1;
   let initialized = false;
   let sessionId = null;
-  let active = false;
+  let active = null;
   const requests = new Map();
 
   function request(method, params) {
@@ -72,7 +72,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
             publish(session, 'ready', {
               provider,
               nativeSessionId: sessionId,
-              capabilities: { streaming: true, approval: true, cancellation: true, resume: true },
+              capabilities: { streaming: true, approval: true, cancellation: true, resume: false },
             });
           })
           .catch(() => {});
@@ -105,7 +105,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
   }
 
   return {
-    get activeTurnId() { return active ? 'active' : null; },
+    get activeTurnId() { return active; },
     onSpawn() {
       request('initialize', {
         protocolVersion: 1,
@@ -116,15 +116,24 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
     handle,
     async input(value) {
       if (!initialized || !sessionId) throw new Error(`${provider} session is not ready`);
-      active = true;
-      await request('session/prompt', { sessionId, prompt: textPrompt(value, provider) });
-      active = false;
-      publish(session, 'turn_completed', { status: 'end_turn' });
+      if (active) throw new Error('Turn already active');
+      const prompt = textPrompt(value, provider);
+      const turnId = String(nextId);
+      active = turnId;
+      publish(session, 'turn_started', { turnId });
+      try {
+        const result = await request('session/prompt', { sessionId, prompt });
+        publish(session, 'turn_completed', { turnId, status: result.stopReason || 'unknown' });
+      } catch (error) {
+        publish(session, 'turn_completed', { turnId, status: 'failed' });
+        throw error;
+      } finally {
+        active = null;
+      }
     },
     cancel() {
       if (!initialized || !sessionId || !active) return false;
       sendLine(session, { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
-      active = false;
       return true;
     },
   };
