@@ -15,7 +15,6 @@ import {
   Database,
   Layers3,
   MessageSquare,
-  Sparkles,
 } from 'lucide-react';
 import { Routes } from '@/routes-base';
 import './styles.css';
@@ -25,6 +24,7 @@ type ProviderName = 'codex' | 'codebuddy' | 'dsh';
 type Provider = {
   provider: ProviderName;
   configured: boolean;
+  available: boolean;
 };
 
 type BridgeEvent = {
@@ -51,14 +51,14 @@ type View = 'home' | 'harnesses' | 'memory' | 'mcp' | 'models';
 const bridgeUrl =
   import.meta.env.VITE_BRIDGE_URL || `http://${window.location.hostname}:43174`;
 const knownProviders: Provider[] = [
-  { provider: 'codex', configured: false },
-  { provider: 'codebuddy', configured: false },
-  { provider: 'dsh', configured: false },
+  { provider: 'codex', configured: false, available: false },
+  { provider: 'codebuddy', configured: false, available: false },
+  { provider: 'dsh', configured: false, available: false },
 ];
 
 const providerLabels: Record<ProviderName, string> = {
   codex: 'Codex',
-  codebuddy: 'CodeBuddy / WorkBuddy',
+  codebuddy: 'CodeBuddy',
   dsh: 'DeepSeek Harness',
 };
 
@@ -153,7 +153,13 @@ function NavButton({
   onClick: () => void;
 }) {
   return (
-    <button className={`nav-item ${active ? 'active' : ''}`} onClick={onClick}>
+    <button
+      className={`nav-item ${active ? 'active' : ''}`}
+      onClick={onClick}
+      aria-label={label}
+      aria-current={active ? 'page' : undefined}
+      title={label}
+    >
       {icon}
       <span>{label}</span>
       {tail && <span className="nav-tail">{tail}</span>}
@@ -206,7 +212,7 @@ export default function HarnessDemo() {
   );
   const displayedProviders = providers.length ? providers : knownProviders;
   const connectedCount = providers.filter(
-    (provider) => provider.configured,
+    (provider) => provider.available,
   ).length;
 
   function reconnect() {
@@ -414,7 +420,7 @@ export default function HarnessDemo() {
   }
 
   return (
-    <div className="window">
+    <div className="harness-demo window">
       <div className="app-shell">
         <aside className="app-sidebar">
           <div className="side-brand">
@@ -444,12 +450,6 @@ export default function HarnessDemo() {
             label="Knowledge"
             icon={<Database />}
             onClick={openKnowledge}
-          />
-          <NavButton
-            active={false}
-            label="Studio"
-            icon={<Sparkles />}
-            onClick={() => navigate(Routes.Agents)}
           />
           <div className="nav-label">Integrations</div>
           <NavButton
@@ -758,7 +758,7 @@ export default function HarnessDemo() {
                                 <>
                                   {attempt ? 'Reconnected' : 'Connected'} at{' '}
                                   {bridge?.checkedAt} · {connectedCount} of{' '}
-                                  {knownProviders.length} harnesses configured
+                                  {knownProviders.length} executables available
                                 </>
                               )}
                         </span>
@@ -781,9 +781,7 @@ export default function HarnessDemo() {
                     </div>
                     <div className="harness-grid">
                       {displayedProviders.map((provider) => {
-                        const available = capability
-                          ? provider.configured
-                          : false;
+                        const available = !!capability && provider.available;
                         return (
                           <article
                             className={`harness-card ${available ? '' : 'off'}`}
@@ -809,9 +807,11 @@ export default function HarnessDemo() {
                               <span className="harness-off-note">
                                 {!capability
                                   ? 'Bridge offline'
-                                  : available
-                                    ? 'Executable available'
-                                    : 'Executable unavailable'}
+                                  : !provider.configured
+                                    ? 'Not configured'
+                                    : available
+                                      ? 'Executable available'
+                                      : 'Configured · executable unavailable'}
                               </span>
                               <button
                                 className="btn ghost sm"
@@ -831,21 +831,13 @@ export default function HarnessDemo() {
                       <div className="card-head">
                         <div>
                           <div className="card-kicker">
-                            Demo capability surface
+                            Native provider ownership
                           </div>
                           <div className="card-title">
                             Managed chat through native protocols
                           </div>
                         </div>
                         <span className="tag-green">Local</span>
-                      </div>
-                      <div className="scope-chips">
-                        <span className="scope-chip on">Discovery</span>
-                        <span className="scope-chip on">Sessions</span>
-                        <span className="scope-chip on">Streaming</span>
-                        <span className="scope-chip on">Cancellation</span>
-                        <span className="scope-chip">Resume</span>
-                        <span className="scope-chip">MCP</span>
                       </div>
                       <div className="scope-toggles">
                         <div className="switch-row">
@@ -854,10 +846,12 @@ export default function HarnessDemo() {
                               Provider authentication
                             </div>
                             <div className="switch-desc">
-                              Native sign-in remains outside RAGFlow.
+                              Sign-in remains in the provider runtime.
+                              Executable discovery does not verify
+                              authentication.
                             </div>
                           </div>
-                          <span className="tag-green">Native</span>
+                          <span className="pill">Not checked</span>
                         </div>
                         <div className="switch-row">
                           <div>
@@ -865,11 +859,10 @@ export default function HarnessDemo() {
                               Permission handling
                             </div>
                             <div className="switch-desc">
-                              Approval requests are surfaced from the provider
-                              protocol.
+                              Session readiness and permission requests are
+                              reported after the selected runtime starts.
                             </div>
                           </div>
-                          <span className="tag-green">Native</span>
                         </div>
                       </div>
                     </div>
