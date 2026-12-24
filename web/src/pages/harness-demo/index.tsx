@@ -217,6 +217,8 @@ export default function HarnessDemo() {
   const [busy, setBusy] = useState(false);
   const chatScroll = useRef<HTMLDivElement>(null);
   const cursor = useRef(0);
+  const activeInput = useRef<AbortController | null>(null);
+  const [sending, setSending] = useState(false);
   const [streamError, setStreamError] = useState('');
   const ready =
     !streamError &&
@@ -224,7 +226,7 @@ export default function HarnessDemo() {
     events.some((row) => row.type === 'ready') &&
     events.at(-1)?.type !== 'terminal';
   const [turnActive, setTurnActive] = useState(false);
-  const working = ready && (busy || turnActive);
+  const working = ready && (sending || turnActive);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [memoryIds, setMemoryIds] = useState<string[]>([]);
@@ -311,6 +313,13 @@ export default function HarnessDemo() {
           },
         );
         if (controller.signal.aborted) return;
+        if (lastCapability.current && lastCapability.current !== capability) {
+          setSession(undefined);
+          setTurnActive(false);
+          setStreamError('');
+          cursor.current = 0;
+          setEvents([]);
+        }
         lastCapability.current = capability;
         setBridge({
           capability,
@@ -373,6 +382,11 @@ export default function HarnessDemo() {
     };
   }, [sessionId, capability, bridge?.checkedAt]);
 
+  useEffect(() => {
+    setSending(false);
+    return () => activeInput.current?.abort();
+  }, [sessionId]);
+
   async function closeSession() {
     if (sessionId) {
       try {
@@ -388,6 +402,11 @@ export default function HarnessDemo() {
       }
     }
     setSession(undefined);
+    setEvents((current) =>
+      current.filter(
+        (row) => !['approval_request', 'user_input_request'].includes(row.type),
+      ),
+    );
     setTurnActive(false);
     setStreamError('');
     cursor.current = 0;
@@ -481,19 +500,24 @@ export default function HarnessDemo() {
   async function sendMessage() {
     if (!ready || working || !message.trim()) return;
     const sent = message.trim();
+    const controller = new AbortController();
+    activeInput.current = controller;
     setMessage('');
-    setBusy(true);
+    setSending(true);
     setError('');
     try {
       await request(`/v1/sessions/${sessionId}/input`, {
         method: 'POST',
         headers: { ...authorization, Origin: window.location.origin },
         body: JSON.stringify({ message: sent }),
+        signal: controller.signal,
       });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Message failed');
+      if (!controller.signal.aborted) {
+        setError(cause instanceof Error ? cause.message : 'Message failed');
+      }
     } finally {
-      setBusy(false);
+      if (!controller.signal.aborted) setSending(false);
     }
   }
 
@@ -798,7 +822,7 @@ export default function HarnessDemo() {
                         <div>
                           <button
                             className="btn ghost sm"
-                            disabled={!working}
+                            disabled={!ready || !turnActive}
                             onClick={() => void cancel()}
                           >
                             Cancel
@@ -999,7 +1023,11 @@ export default function HarnessDemo() {
                               <button
                                 className="btn ghost sm"
                                 disabled={
-                                  !available || connecting || busy || turnActive
+                                  !available ||
+                                  connecting ||
+                                  busy ||
+                                  turnActive ||
+                                  sending
                                 }
                                 onClick={() =>
                                   void startSession(provider.provider)
