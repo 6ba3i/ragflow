@@ -2,7 +2,7 @@
 
 This dependency-free Node process is the local process boundary for user-installed harnesses. It does not contain or distribute a harness runtime.
 
-The bridge requires `RAGFLOW_BRIDGE_BOOTSTRAP_TOKEN` and keeps the resulting per-run capability in memory. Requests require an exact configured `Host` and `Origin`, then use the capability in an Authorization header.
+The bridge keeps a per-run capability in memory. The UI obtains it through a loopback-only bootstrap request. Requests require an exact configured `Host` and `Origin`, then use the capability in an Authorization header.
 
 Provider executable paths are supplied by the operator through `RAGFLOW_BRIDGE_CODEX_BIN`, `RAGFLOW_BRIDGE_CODEBUDDY_BIN` and `RAGFLOW_BRIDGE_DSH_BIN`. Arguments are fixed by the bridge and may be overridden only through the corresponding JSON array environment variables during controlled development.
 

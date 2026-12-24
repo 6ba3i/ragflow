@@ -1,4 +1,10 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useNavigate } from 'react-router';
 import {
   Bot,
@@ -115,7 +121,6 @@ function NavButton({
 export default function HarnessDemo() {
   const navigate = useNavigate();
   const [view, setView] = useState<View>('home');
-  const [bootstrapToken, setBootstrapToken] = useState('');
   const [capability, setCapability] = useState('');
   const [providers, setProviders] = useState<Provider[]>([]);
   const [selectedProvider, setSelectedProvider] =
@@ -152,16 +157,13 @@ export default function HarnessDemo() {
     setMemory(result);
   }
 
-  async function connect() {
+  const connect = useCallback(async () => {
     setBusy(true);
     setError('');
     try {
       const result = await request<{ capability: string }>('/v1/bootstrap', {
         method: 'POST',
-        headers: {
-          'x-ragflow-bridge-bootstrap': bootstrapToken,
-          Origin: window.location.origin,
-        },
+        headers: { Origin: window.location.origin },
       });
       const available = await request<{ providers: Provider[] }>(
         '/v1/providers',
@@ -182,7 +184,11 @@ export default function HarnessDemo() {
     } finally {
       setBusy(false);
     }
-  }
+  }, []);
+
+  useEffect(() => {
+    void connect();
+  }, [connect]);
 
   async function startSession(provider = selectedProvider) {
     setBusy(true);
@@ -607,26 +613,21 @@ export default function HarnessDemo() {
                           />{' '}
                           {capability
                             ? 'Bridge capability active'
-                            : 'Enter the bootstrap token to connect'}
+                            : 'Waiting for the local bridge'}
                         </span>
                         <span>Transport: local HTTP + SSE</span>
                       </div>
                       <div className="memory-config-foot">
-                        <input
-                          className="input"
-                          type="password"
-                          value={bootstrapToken}
-                          onChange={(event) =>
-                            setBootstrapToken(event.target.value)
-                          }
-                          placeholder="Bridge bootstrap token"
-                        />
+                        <span className="view-sub">
+                          The bridge connects automatically from this local
+                          origin.
+                        </span>
                         <button
                           className="btn primary"
-                          disabled={busy || !bootstrapToken}
-                          onClick={connect}
+                          disabled={busy}
+                          onClick={() => void connect()}
                         >
-                          Connect
+                          {busy ? 'Connecting…' : 'Reconnect'}
                         </button>
                       </div>
                     </div>

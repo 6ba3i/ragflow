@@ -15,7 +15,6 @@ const BRIDGE_HOME = path.resolve(
   process.env.RAGFLOW_BRIDGE_HOME || path.join(os.tmpdir(), 'ragflow-desktop-harness'),
 );
 const MEMORY_FILE = path.join(BRIDGE_HOME, 'memory', 'MEMORY.md');
-const BOOTSTRAP_TOKEN = process.env.RAGFLOW_BRIDGE_BOOTSTRAP_TOKEN || '';
 const ALLOWED_HOSTS = new Set(
   (process.env.RAGFLOW_BRIDGE_ALLOWED_HOSTS || `${BRIDGE_HOST}:${BRIDGE_PORT}`)
     .split(',')
@@ -42,7 +41,6 @@ const LIMITS = Object.freeze({
 
 const PROVIDERS = ['codex', 'codebuddy', 'dsh'];
 const sessions = new Map();
-let bootstrapUsed = false;
 let capability = null;
 let stopping = false;
 
@@ -78,10 +76,6 @@ const commands = {
 if (!Number.isInteger(BRIDGE_PORT) || BRIDGE_PORT < 1 || BRIDGE_PORT > 65535) {
   throw new Error('RAGFLOW_BRIDGE_PORT must be a valid TCP port');
 }
-if (!BOOTSTRAP_TOKEN) {
-  throw new Error('RAGFLOW_BRIDGE_BOOTSTRAP_TOKEN is required');
-}
-
 function json(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -407,12 +401,7 @@ async function handle(req, res) {
   }
   if (req.method === 'POST' && url.pathname === '/v1/bootstrap') {
     if (!requireBoundary(req, res)) return;
-    const presented = req.headers['x-ragflow-bridge-bootstrap'] || '';
-    if (bootstrapUsed || !secureEquals(presented, BOOTSTRAP_TOKEN)) {
-      return json(res, 401, { error: 'bootstrap rejected' });
-    }
-    bootstrapUsed = true;
-    capability = randomBytes(32).toString('base64url');
+    if (!capability) capability = randomBytes(32).toString('base64url');
     return json(res, 200, { capability });
   }
   if (parts[0] !== 'v1' || !requireCapability(req, res)) return;
