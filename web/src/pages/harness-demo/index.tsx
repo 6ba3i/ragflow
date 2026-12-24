@@ -24,6 +24,7 @@ import {
   Layers3,
   MessageSquare,
 } from 'lucide-react';
+import { SelectWithSearch } from '@/components/originui/select-with-search';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Routes } from '@/routes-base';
@@ -38,6 +39,10 @@ type Provider = {
   available: boolean;
 };
 
+type Models = {
+  choices: { value: string; label: string }[];
+  currentModel: string;
+};
 type BridgeEvent = NativeRequestEvent & {
   id: string;
   sequence?: number;
@@ -233,7 +238,9 @@ export default function HarnessDemo() {
     events.some((row) => row.type === 'ready') &&
     events.at(-1)?.type !== 'terminal';
   const [turnActive, setTurnActive] = useState(false);
-  const working = ready && (sending || turnActive);
+  const [models, setModels] = useState<Models>();
+  const [selecting, setSelecting] = useState(false);
+  const working = ready && (sending || turnActive || selecting);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [memoryIds, setMemoryIds] = useState<string[]>([]);
@@ -462,6 +469,7 @@ export default function HarnessDemo() {
     }
     setEvents([]);
     setView('home');
+    setModels(undefined);
     setSelectedProvider(provider);
     try {
       const result = await request<{ sessionId: string }>('/v1/sessions', {
@@ -524,6 +532,10 @@ export default function HarnessDemo() {
         const event = JSON.parse(data.slice(6)) as BridgeEvent;
         if (!event.sequence || event.sequence <= cursor.current) continue;
         cursor.current = event.sequence;
+        if (event.type === 'models') {
+          setModels(event as BridgeEvent & Models);
+          continue;
+        }
         if (event.type === 'history_changed') {
           setHistoryVersion((n) => n + 1);
           continue;
@@ -538,6 +550,24 @@ export default function HarnessDemo() {
           return;
         }
       }
+    }
+  }
+
+  async function selectModel(model: string) {
+    if (!ready || working || model === models?.currentModel) return;
+    setSelecting(true);
+    setError('');
+    try {
+      await bridgeRequest<Models>(`/v1/sessions/${sessionId}/model`, {
+        method: 'POST',
+        body: JSON.stringify({ model }),
+      });
+    } catch (cause) {
+      setError(
+        cause instanceof Error ? cause.message : 'Model selection failed',
+      );
+    } finally {
+      setSelecting(false);
     }
   }
 
@@ -670,7 +700,7 @@ export default function HarnessDemo() {
                     <span>Chats</span>
                     <button
                       className="btn ghost sm"
-                      disabled={busy || working}
+                      disabled={busy || working || !!turnActive}
                       onClick={() => setChoosing(true)}
                     >
                       + New
@@ -911,15 +941,36 @@ export default function HarnessDemo() {
                           />
                           <div className="composer-foot">
                             <div className="composer-left">
-                              <button
-                                className="memory-attach"
-                                onClick={openMemory}
+                              <label
+                                htmlFor="harness-model"
+                                className="sr-only"
                               >
-                                Open Memory
-                              </button>
-                              <span className="composer-hint">
-                                Review native requests in chat
-                              </span>
+                                Chat model
+                              </label>
+                              <SelectWithSearch
+                                triggerId="harness-model"
+                                triggerClassName="h-8 w-[min(190px,48vw)] text-xs"
+                                options={
+                                  sessionId ? (models?.choices ?? []) : []
+                                }
+                                value={
+                                  sessionId ? models?.currentModel : undefined
+                                }
+                                placeholder={
+                                  !sessionId
+                                    ? 'Choose an agent'
+                                    : selecting
+                                      ? 'Changing model…'
+                                      : models
+                                        ? 'Agent default'
+                                        : 'Loading models…'
+                                }
+                                allowClear={false}
+                                disabled={
+                                  !ready || working || !models?.choices.length
+                                }
+                                onChange={(model) => void selectModel(model)}
+                              />
                             </div>
                             <div>
                               <button
