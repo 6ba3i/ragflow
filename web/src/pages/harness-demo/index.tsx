@@ -5,6 +5,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import dayjs from 'dayjs';
 import { useNavigate } from 'react-router';
 import {
   Bot,
@@ -121,11 +122,24 @@ function NavButton({
 export default function HarnessDemo() {
   const navigate = useNavigate();
   const [view, setView] = useState<View>('home');
-  const [capability, setCapability] = useState('');
-  const [providers, setProviders] = useState<Provider[]>([]);
+  const [attempt, setAttempt] = useState(0);
+  const [bridge, setBridge] = useState<{
+    capability: string;
+    providers: Provider[];
+    checkedAt: string;
+  }>();
+  const [connectionError, setConnectionError] = useState('');
+  const [connecting, setConnecting] = useState(true);
+  const { capability = '', providers = [] } = bridge ?? {};
+  const bridgeStatus = connecting
+    ? 'Connecting…'
+    : bridge
+      ? 'Connected'
+      : 'Offline';
   const [selectedProvider, setSelectedProvider] =
     useState<ProviderName>('codex');
-  const [sessionId, setSessionId] = useState('');
+  const [session, setSession] = useState<{ id: string; capability: string }>();
+  const sessionId = session?.capability === capability ? session.id : '';
   const [events, setEvents] = useState<BridgeEvent[]>([]);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -146,49 +160,76 @@ export default function HarnessDemo() {
     (provider) => provider.configured,
   ).length;
 
-  async function loadMemory(token = capability) {
-    if (!token) return;
-    const result = await request<MemoryDocument>('/v1/memory', {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Origin: window.location.origin,
-      },
-    });
-    setMemory(result);
+  function reconnect() {
+    setAttempt((current) => current + 1);
   }
 
-  const connect = useCallback(async () => {
-    setBusy(true);
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([
+      controller.signal,
+      AbortSignal.timeout(8000),
+    ]);
+    async function connect() {
+      setConnecting(true);
+      setConnectionError('');
+      try {
+        const { capability } = await request<{ capability: string }>(
+          '/v1/bootstrap',
+          {
+            method: 'POST',
+            signal,
+          },
+        );
+        const { providers } = await request<{ providers: Provider[] }>(
+          '/v1/providers',
+          {
+            headers: { Authorization: `Bearer ${capability}` },
+            signal,
+          },
+        );
+        setBridge({
+          capability,
+          providers,
+          checkedAt: dayjs().format('HH:mm:ss'),
+        });
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        setBridge(undefined);
+        setConnectionError(
+          cause instanceof TypeError || signal.aborted
+            ? `Cannot reach the bridge. Start it with RAGFLOW_BRIDGE_ALLOWED_ORIGINS=${window.location.origin} and try again.`
+            : cause instanceof Error
+              ? cause.message
+              : 'Bridge connection failed',
+        );
+      } finally {
+        if (!controller.signal.aborted) setConnecting(false);
+      }
+    }
+    void connect();
+    return () => controller.abort();
+  }, [attempt]);
+
+  const loadMemory = useCallback(async () => {
+    if (!capability) return;
     setError('');
     try {
-      const result = await request<{ capability: string }>('/v1/bootstrap', {
-        method: 'POST',
-        headers: { Origin: window.location.origin },
-      });
-      const available = await request<{ providers: Provider[] }>(
-        '/v1/providers',
-        {
-          headers: {
-            Authorization: `Bearer ${result.capability}`,
-            Origin: window.location.origin,
-          },
-        },
+      setMemory(
+        await request<MemoryDocument>('/v1/memory', { headers: authorization }),
       );
-      setCapability(result.capability);
-      setProviders(available.providers);
-      await loadMemory(result.capability);
     } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : 'Bridge connection failed',
-      );
-    } finally {
-      setBusy(false);
+      setError(cause instanceof Error ? cause.message : 'Memory load failed');
     }
-  }, []);
+  }, [authorization, capability]);
 
   useEffect(() => {
-    void connect();
-  }, [connect]);
+    if (view === 'memory' && !memory.revision) void loadMemory();
+  }, [view, memory.revision, loadMemory]);
+
+  function openMemory() {
+    setView('memory');
+  }
 
   async function startSession(provider = selectedProvider) {
     setBusy(true);
@@ -202,7 +243,7 @@ export default function HarnessDemo() {
         headers: { ...authorization, Origin: window.location.origin },
         body: JSON.stringify({ provider }),
       });
-      setSessionId(result.sessionId);
+      setSession({ id: result.sessionId, capability });
       void consumeEvents(result.sessionId, capability).catch((cause) => {
         setError(
           cause instanceof Error ? cause.message : 'Event stream failed',
@@ -327,10 +368,7 @@ export default function HarnessDemo() {
             label="Memory"
             tail="Wiki"
             icon={<Layers3 />}
-            onClick={() => {
-              setView('memory');
-              void loadMemory();
-            }}
+            onClick={openMemory}
           />
           <NavButton
             active={false}
@@ -369,10 +407,11 @@ export default function HarnessDemo() {
             onClick={() => setView('harnesses')}
           >
             <div className="shc-top">
-              <span className="status-dot on" /> <span>Harnesses</span>
+              <span className={`status-dot ${bridge ? 'on' : 'off'}`} />{' '}
+              <span>Harnesses</span>
             </div>
             <div className="shc-count">
-              {connectedCount} harnesses available
+              {bridge ? `${connectedCount} harnesses available` : bridgeStatus}
             </div>
             <div className="shc-sub">Local bridge · native protocols</div>
           </button>
@@ -432,13 +471,7 @@ export default function HarnessDemo() {
                         </div>
                       </div>
                     </div>
-                    <button
-                      className="memory-chip"
-                      onClick={() => {
-                        setView('memory');
-                        void loadMemory();
-                      }}
-                    >
+                    <button className="memory-chip" onClick={openMemory}>
                       <span className="dot on" /> Memory · Markdown vault
                     </button>
                   </div>
@@ -509,10 +542,7 @@ export default function HarnessDemo() {
                         <div className="composer-left">
                           <button
                             className="memory-attach"
-                            onClick={() => {
-                              setView('memory');
-                              void loadMemory();
-                            }}
+                            onClick={openMemory}
                           >
                             <span className="dot on" /> Memory.md
                           </button>
@@ -602,32 +632,35 @@ export default function HarnessDemo() {
                       <div className="card-kicker">Local bridge connection</div>
                       <div className="endpoint-row">
                         <code>{bridgeUrl}</code>
-                        <span className="tag-green">
-                          {capability ? 'Connected' : 'Offline'}
+                        <span
+                          className={
+                            bridge && !connecting ? 'tag-green' : 'pill'
+                          }
+                        >
+                          {bridgeStatus}
                         </span>
                       </div>
                       <div className="endpoint-meta">
-                        <span>
-                          <span
-                            className={`status-dot ${capability ? 'on' : 'off'}`}
-                          />{' '}
-                          {capability
-                            ? 'Bridge capability active'
-                            : 'Waiting for the local bridge'}
-                        </span>
-                        <span>Transport: local HTTP + SSE</span>
+                        <span>Browser origin · {window.location.origin}</span>
                       </div>
                       <div className="memory-config-foot">
-                        <span className="view-sub">
-                          The bridge connects automatically from this local
-                          origin.
+                        <span className="view-sub" role="status">
+                          {connecting
+                            ? 'Checking the local bridge…'
+                            : connectionError || (
+                                <>
+                                  {attempt ? 'Reconnected' : 'Connected'} at{' '}
+                                  {bridge?.checkedAt} · {connectedCount} of{' '}
+                                  {knownProviders.length} harnesses configured
+                                </>
+                              )}
                         </span>
                         <button
                           className="btn primary"
-                          disabled={busy}
-                          onClick={() => void connect()}
+                          disabled={busy || connecting}
+                          onClick={reconnect}
                         >
-                          {busy ? 'Connecting…' : 'Reconnect'}
+                          {connecting ? 'Connecting…' : 'Reconnect'}
                         </button>
                       </div>
                     </div>
@@ -675,7 +708,7 @@ export default function HarnessDemo() {
                               </span>
                               <button
                                 className="btn ghost sm"
-                                disabled={!available}
+                                disabled={!available || connecting || busy}
                                 onClick={() =>
                                   void startSession(provider.provider)
                                 }
@@ -784,7 +817,7 @@ export default function HarnessDemo() {
                       <div className="card-kicker">Current status</div>
                       <div className="server-row">
                         <span>Bridge</span>
-                        <b>{capability ? 'Connected' : 'Offline'}</b>
+                        <b>{bridgeStatus}</b>
                       </div>
                       <div className="server-row">
                         <span>Available</span>
@@ -826,7 +859,7 @@ export default function HarnessDemo() {
                     <button
                       className="btn ghost"
                       disabled={!capability || memorySaving}
-                      onClick={() => void loadMemory()}
+                      onClick={loadMemory}
                     >
                       Reload
                     </button>
@@ -880,7 +913,7 @@ export default function HarnessDemo() {
                             }))
                           }
                           placeholder="# Memory\n\nWrite a durable note for the next harness turn."
-                          disabled={!capability}
+                          disabled={!capability || !memory.revision}
                         />
                       </div>
                     </div>

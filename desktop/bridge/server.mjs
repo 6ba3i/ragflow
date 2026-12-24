@@ -91,8 +91,8 @@ function applyCors(req, res) {
   if (origin && ALLOWED_ORIGINS.has(origin)) {
     res.setHeader('access-control-allow-origin', origin);
     res.setHeader('vary', 'Origin');
-    res.setHeader('access-control-allow-headers', 'Authorization, Content-Type, X-RagFlow-Bridge-Bootstrap');
-    res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('access-control-allow-headers', 'Authorization, Content-Type');
+    res.setHeader('access-control-allow-methods', 'GET, POST, PUT, DELETE, OPTIONS');
   }
 }
 
