@@ -1,10 +1,10 @@
 # RAGFlow Desktop harness bridge
 
-The Linux app and browser preview each use a local Node bridge. Each chat starts a user-installed executable with its own native sign-in. The bridge uses Codex App Server for Codex and ACP for CodeBuddy and DeepSeek Harness. An available executable does not guarantee a working sign-in or model.
+The Linux app and browser preview each use a local Node bridge. Each chat starts a user-installed executable with its own native sign-in. The bridge uses Codex App Server for Codex, ACP for CodeBuddy and DeepSeek Harness, and bidirectional stream-json for Claude Code. An available executable does not guarantee a working sign-in or model.
 
 ## Linux desktop app
 
-Open **RAGFlow Harness** from Applications. The Tauri window starts the embedded Go engine and the local bridge. Closing the window stops both. The app uses the system WebKitGTK 4.1 runtime, Node.js 20 or later and `flock`. Make the installed `codex`, `codebuddy` and `dsh` executables available on the desktop session's PATH or set the absolute paths described below.
+Open **RAGFlow Harness** from Applications. The Tauri window starts the embedded Go engine and the local bridge. Closing the window stops both. The app uses the system WebKitGTK 4.1 runtime, Node.js 20 or later and `flock`. Make the installed `codex`, `codebuddy`, `dsh` and `claude` executables available on the desktop session's PATH or set the absolute paths described below.
 
 The default workspace is `~/.local/share/ai.infini.ragflow.harness/data`, with chat history and Memory under `bridge/`. The preview keeps its own history. Startup diagnostics are in `~/.local/share/ai.infini.ragflow.harness/logs/engine.log`. The app uses loopback ports 19391, 19393, 19394 and 43190, plus a temporary UI port.
 
@@ -20,6 +20,8 @@ The package lands in `desktop/src-tauri/target/release/bundle/deb/`. The build c
 ## Local preview
 
 Use the project's Node version and existing web dependencies. Configure absolute executable paths in the launching environment using `RAGFLOW_BRIDGE_CODEX_BIN`, `RAGFLOW_BRIDGE_CODEBUDDY_BIN` and `RAGFLOW_BRIDGE_DSH_BIN`. Their default arguments are `app-server`, `--acp` and `--profile acp` respectively. The corresponding `_ARGS` variables accept JSON arrays. Leave unwanted providers unset.
+
+For Claude Code, point `RAGFLOW_BRIDGE_CLAUDE_BIN` at the local `claude` executable. Sign in through Claude Code before starting a conversation. This integration was checked with Claude Code 2.1.358. The bridge supplies the stream-json, session and permission flags. Optional `RAGFLOW_BRIDGE_CLAUDE_ARGS` is a JSON array of additional host flags prepended to those arguments. Keep credentials out of command arguments.
 
 From the checkout root, start the bridge in one terminal.
 
@@ -42,7 +44,7 @@ Run the existing Go desktop API separately for Knowledge and Models. Use `node d
 
 - Each new chat gets its own working directory. Saved chats reuse that path when continued. The native process runs as the desktop user with its usual home and provider-specific environment. A separate working directory does not isolate filesystem access. Stop a turn with **Cancel** or terminate the process with **End chat**. Switching providers ends the previous chat.
 - The browser retries interrupted streams using an event cursor. The bridge keeps up to 10,000 events or 8 MiB per chat and stops disconnected processes after 60 seconds. Reloading discards the browser's in-memory connection. The bridge allows 32 sessions including recently finished sessions retained for replay.
-- Native requests expire after ten minutes. Only supported one-time actions, turn-scoped permissions and non-secret questions are available. Review what the harness asks to do before accepting.
+- Native requests expire after ten minutes. Only supported one-time actions, turn-scoped permissions and non-secret questions are available. Review what the harness asks to do before accepting. Claude Code uses its default permission mode. When it requests a decision, the app offers one-time approval or rejection and supports single or multiple answers to Claude questions. Tool arguments can appear in the session event stream. Keep secrets out of commands and answers.
 - The data directory defaults to `$XDG_DATA_HOME/ragflow-desktop-harness`, falling back to `~/.local/share/ragflow-desktop-harness`. Set `RAGFLOW_BRIDGE_HOME` to override it. The previous temporary directory is left untouched. To reuse it explicitly, select the former `$TMPDIR/ragflow-desktop-harness` directory as the bridge home after checking ownership and permissions. Use one bridge per data directory.
 - The desktop UI enables local chat saving by default. Clear **Save new chats on this desktop** in **+ New** before choosing an agent to keep new chats out of history for this page visit. Saved chats contain user and assistant text, provenance and a native session ID when available. The limit is 512 messages or 1 MiB of text. Text may contain private data. The bridge writes snapshots after turns and at orderly end of chat. Chats created without saving cannot be recovered from the bridge. The harness may maintain its own history.
 - **Copy transcript to Memory** writes the saved conversation as Markdown with source references. Manual edits protect the page from automatic replacement. Memory uses Markdown files, revision checks and snapshot history. Search returns matching lines with citations. External editors do not share the bridge write lock. Reload to reconcile changes before saving.
@@ -52,22 +54,22 @@ Run the existing Go desktop API separately for Knowledge and Models. Use `node d
 
 Select a saved conversation in **Chats** to open it directly in the composer with its original agent. This ends the current idle session and starts the selected harness without sending a message. If the agent is unavailable or the chat is already open elsewhere, you can still read the transcript and copy it to Memory. Finish or cancel a running turn first. Follow-ups append to the same saved conversation. Only one window can write to a chat at a time.
 
-- **Resumed** means the harness reopened its native session. Codex uses persistent threads for saved chats and calls `thread/resume`. ACP uses `session/resume` or `session/load` when advertised. The bridge displays the saved messages once and sends no transcript on native resume.
+- **Resumed** means the harness reopened its native session. Codex uses persistent threads for saved chats and calls `thread/resume`. Claude Code assigns each saved chat a separate UUID and reopens it with `--resume`. A missing Claude transcript offers text continuation. Other startup errors stop the session. ACP uses `session/resume` or `session/load` when advertised. The bridge displays the saved messages once and sends no transcript on native resume.
 - Older chats, chats with scoped MCP access and chats whose native session cannot be reopened use a fresh session. The composer explains what **Send with history** or Enter will include with the first follow-up. Long conversations include only recent text, as indicated in the composer. The agent receives that text when you send. Files, prior tool state and permissions cannot be reconstructed from text.
 - If native resume fails, use **End chat** and reopen the saved conversation to retry. Opening or closing a chat alone leaves the saved transcript unchanged. A failed first turn using saved text leaves the prior snapshot intact.
 - Memory and Knowledge access from a previous chat expires when that session ends. Selections for a new chat remain pending when continuing a saved chat.
 
 ## Agent and model selection
 
-Choose **+ New** to pick Codex, CodeBuddy or DeepSeek Harness. Selecting an agent ends the current session. Opening the picker alone keeps the current chat running.
+Choose **+ New** to pick Codex, CodeBuddy, DeepSeek Harness or Claude Code. Selecting an agent ends the current session. Opening the picker alone keeps the current chat running.
 
-The model control below the message box lists models reported by the active harness. Codex uses `model/list` and passes a selection on the next `turn/start`. ACP uses the model configuration option or the session model list when provided. A harness that supplies no choices keeps its default. The bridge does not edit provider configuration files.
+The model control below the message box lists models reported by the active harness. Codex uses `model/list` and passes a selection on the next `turn/start`. Claude Code reports models at initialization. The bridge confirms changes with `set_model` and restores the selected model when you reopen a saved chat. If the model disappears from the list, the app warns you and uses the provider default. ACP uses the model configuration option or the session model list when provided. A harness that supplies no choices keeps its default. The bridge does not edit provider configuration files.
 
 ## Session context
 
 The local desktop owner can select saved Memory pages and enter Knowledge dataset IDs in **MCP**. Inspect the next chat's selection under **Harnesses**. The selection clears on session creation. The new chat can read the current contents of selected pages and search selected datasets until it ends. Retrieved data may be sent to the harness model. Knowledge retrieval can invoke configured embedding services.
 
-The bridge supplies a session-specific stdio MCP server to the native session. Its loopback endpoint uses a separate session credential. No global harness settings are edited. MCP scope only limits the tools supplied by this bridge. A harness can have its own tools, permissions and MCP servers. Native discovery and execution depend on the installed provider.
+The bridge supplies a session-specific stdio MCP server to the native session. Its loopback endpoint uses a separate session credential. Claude Code receives this server through its control stream. The bridge checks the connection before marking the chat ready. It disables Claude session persistence for scoped and unsaved chats. No global harness settings are edited. MCP scope only limits the tools supplied by this bridge. A harness can have its own tools, permissions and MCP servers. Native discovery and execution depend on the installed provider.
 
 ## Trusted LAN demo on Linux
 
