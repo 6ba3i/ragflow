@@ -1,7 +1,8 @@
 import http from 'node:http';
 import { execFile, spawn } from 'node:child_process';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { access, mkdir, readFile, rename, writeFile, rm, stat } from 'node:fs/promises';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { access, mkdir, rm, stat } from 'node:fs/promises';
+import { createMemoryStore } from './memory.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -13,9 +14,9 @@ import { createAcpAdapter } from './acp.mjs';
 const BRIDGE_HOST = process.env.RAGFLOW_BRIDGE_HOST || '127.0.0.1';
 const BRIDGE_PORT = Number.parseInt(process.env.RAGFLOW_BRIDGE_PORT || '43174', 10);
 const BRIDGE_HOME = path.resolve(
-  process.env.RAGFLOW_BRIDGE_HOME || path.join(os.tmpdir(), 'ragflow-desktop-harness'),
+  process.env.RAGFLOW_BRIDGE_HOME || path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'ragflow-desktop-harness'),
 );
-const MEMORY_FILE = path.join(BRIDGE_HOME, 'memory', 'MEMORY.md');
+const memory = createMemoryStore(BRIDGE_HOME);
 const listenAll = BRIDGE_HOST === '0.0.0.0';
 const ALLOWED_HOSTS = new Set(
   (process.env.RAGFLOW_BRIDGE_ALLOWED_HOSTS || `${BRIDGE_HOST}:${BRIDGE_PORT}`)
@@ -159,7 +160,7 @@ async function allowRemoteBrowser(req, res) {
   try {
     await promisify(execFile)('/usr/bin/zenity', [
       '--question', '--default-cancel', '--timeout=30', '--title=RAGFlow Desktop',
-      `--text=Allow ${remoteAddress} to use your signed-in harnesses and demo Memory?`,
+      `--text=Allow ${remoteAddress} to run your signed-in harnesses and respond to their permission requests for up to 8 hours?`,
     ], { timeout: 32000 });
     return !res.destroyed;
   } catch {
@@ -203,26 +204,6 @@ async function readBody(req) {
   if (size === 0) return {};
   const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
   return JSON.parse(text);
-}
-
-function memoryRevision(content) {
-  return createHash('sha256').update(content).digest('hex');
-}
-
-async function readMemory() {
-  try {
-    return await readFile(MEMORY_FILE, 'utf8');
-  } catch (error) {
-    if (error.code === 'ENOENT') return '';
-    throw error;
-  }
-}
-
-async function writeMemory(content) {
-  await mkdir(path.dirname(MEMORY_FILE), { recursive: true, mode: 0o700 });
-  const temporary = `${MEMORY_FILE}.${opaqueId('write')}.tmp`;
-  await writeFile(temporary, content, { encoding: 'utf8', mode: 0o600 });
-  await rename(temporary, MEMORY_FILE);
 }
 
 function publish(session, type, data = {}) {
@@ -524,6 +505,23 @@ async function handle(req, res) {
   const device = currentDevice(req);
   if (!device) return json(res, 401, { error: 'Reconnect to the bridge' });
   req.device = device;
+  if (parts[1] === 'memory') {
+    if (!device.local) return rejectBoundary(res);
+    const page = url.searchParams.get('page') ?? undefined;
+    try {
+      if (req.method === 'GET') {
+        if (parts.length === 2) return json(res, 200, await memory.get(page));
+        if (parts[2] === 'pages') return json(res, 200, { pages: await memory.list() });
+        if (parts[2] === 'history') return json(res, 200, { versions: await memory.history(page) });
+        if (parts[2] === 'search') return json(res, 200, { results: await memory.search(url.searchParams.get('q')) });
+      }
+      if (req.method === 'PUT' && parts.length === 2) return json(res, 200, await memory.save(await readBody(req)));
+      if (req.method === 'POST' && parts[2] === 'restore') return json(res, 200, await memory.restore(await readBody(req)));
+      return json(res, 404, { error: 'Unknown memory action' });
+    } catch (error) {
+      return json(res, error.status || 500, { error: error.status ? error.message : 'Memory operation failed' });
+    }
+  }
   if (parts[1] === 'devices') {
     if (!device.local) return rejectBoundary(res);
     if (req.method === 'GET') {
@@ -546,30 +544,6 @@ async function handle(req, res) {
         available: await available(commands[provider]),
       }))),
     });
-  }
-  if (req.method === 'GET' && url.pathname === '/v1/memory') {
-    const content = await readMemory();
-    return json(res, 200, { path: 'MEMORY.md', content, revision: memoryRevision(content) });
-  }
-  if (req.method === 'PUT' && url.pathname === '/v1/memory') {
-    try {
-      const body = await readBody(req);
-      if (typeof body.content !== 'string' || typeof body.revision !== 'string') {
-        return json(res, 400, { error: 'memory content and revision are required' });
-      }
-      const current = await readMemory();
-      const currentRevision = memoryRevision(current);
-      if (body.revision !== currentRevision) {
-        return json(res, 409, { error: 'memory revision conflict', revision: currentRevision });
-      }
-      if (Buffer.byteLength(body.content, 'utf8') > LIMITS.bodyBytes) {
-        return json(res, 413, { error: 'memory content too large' });
-      }
-      await writeMemory(body.content);
-      return json(res, 200, { path: 'MEMORY.md', revision: memoryRevision(body.content) });
-    } catch (error) {
-      return json(res, 400, { error: error.message });
-    }
   }
   if (req.method === 'POST' && url.pathname === '/v1/sessions') {
     try {

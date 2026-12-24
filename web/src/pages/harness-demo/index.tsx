@@ -7,7 +7,7 @@ import {
   type ReactNode,
 } from 'react';
 import dayjs from 'dayjs';
-import { useNavigate } from 'react-router';
+import MemoryWorkspace from './memory';
 import {
   Bot,
   Cable,
@@ -41,12 +41,6 @@ type BridgeEvent = NativeRequestEvent & {
   status?: string;
   title?: string;
   tool?: string;
-};
-
-type MemoryDocument = {
-  path: string;
-  content: string;
-  revision: string;
 };
 
 type View = 'home' | 'harnesses' | 'memory' | 'mcp' | 'models';
@@ -196,7 +190,6 @@ function NavButton({
 }
 
 export default function HarnessDemo() {
-  const navigate = useNavigate();
   const [view, setView] = useState<View>('home');
   const [attempt, setAttempt] = useState(0);
   const [bridge, setBridge] = useState<{
@@ -231,12 +224,8 @@ export default function HarnessDemo() {
   const working = ready && (busy || turnActive);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const [memory, setMemory] = useState<MemoryDocument>({
-    path: 'MEMORY.md',
-    content: '',
-    revision: '',
-  });
-  const [memorySaving, setMemorySaving] = useState(false);
+  const [memoryIds, setMemoryIds] = useState<string[]>([]);
+  const [memoryVisited, setMemoryVisited] = useState(false);
 
   const authorization = useMemo(
     () => ({ Authorization: `Bearer ${capability}` }),
@@ -340,23 +329,8 @@ export default function HarnessDemo() {
     return () => controller.abort();
   }, [attempt]);
 
-  const loadMemory = useCallback(async () => {
-    if (!capability) return;
-    setError('');
-    try {
-      setMemory(
-        await request<MemoryDocument>('/v1/memory', { headers: authorization }),
-      );
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Memory load failed');
-    }
-  }, [authorization, capability]);
-
-  useEffect(() => {
-    if (view === 'memory' && !memory.revision) void loadMemory();
-  }, [view, memory.revision, loadMemory]);
-
   function openMemory() {
+    setMemoryVisited(true);
     setView('memory');
   }
 
@@ -528,31 +502,8 @@ export default function HarnessDemo() {
     }
   }
 
-  async function saveMemory() {
-    setMemorySaving(true);
-    setError('');
-    try {
-      const result = await request<{ path: string; revision: string }>(
-        '/v1/memory',
-        {
-          method: 'PUT',
-          headers: { ...authorization, Origin: window.location.origin },
-          body: JSON.stringify({
-            content: memory.content,
-            revision: memory.revision,
-          }),
-        },
-      );
-      setMemory((current) => ({ ...current, ...result }));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Memory save failed');
-    } finally {
-      setMemorySaving(false);
-    }
-  }
-
   function openKnowledge() {
-    navigate(Routes.Datasets);
+    window.open(Routes.Datasets, '_blank', 'noopener');
   }
 
   return (
@@ -686,7 +637,7 @@ export default function HarnessDemo() {
                       </button>
                     )}
                     <button className="memory-chip" onClick={openMemory}>
-                      <span className="dot on" /> Memory · Markdown vault
+                      Memory
                     </button>
                   </div>
                   <div className="chat-scroll" ref={chatScroll}>
@@ -811,7 +762,7 @@ export default function HarnessDemo() {
                             className="memory-attach"
                             onClick={openMemory}
                           >
-                            <span className="dot on" /> Memory.md
+                            Open Memory
                           </button>
                           <span className="composer-hint">
                             Native protocol events · approvals remain with the
@@ -1112,7 +1063,9 @@ export default function HarnessDemo() {
                       </div>
                       <div className="server-row">
                         <span>Memory</span>
-                        <b>Markdown demo</b>
+                        <b>
+                          {bridge?.local ? 'Local Markdown' : 'Desktop only'}
+                        </b>
                       </div>
                     </div>
                   </aside>
@@ -1121,117 +1074,24 @@ export default function HarnessDemo() {
             </section>
           )}
 
-          {view === 'memory' && (
-            <section className="screen active">
-              <div className="memory-head">
-                <div className="memory-titlebar">
-                  <button
-                    className="crumb-back"
-                    onClick={() => setView('home')}
-                  >
-                    ← Chat
-                  </button>
-                  <div className="memory-title-wrap">
-                    <div className="memory-title-row">
-                      <h2 className="memory-title">Memory Wiki</h2>
-                      <span className="pill builtin-pill">Markdown demo</span>
-                    </div>
-                    <div className="memory-sub">
-                      A local Markdown document shared by the demo workspace.
-                    </div>
-                  </div>
-                  <div className="memory-actions">
-                    <button
-                      className="btn ghost"
-                      disabled={!capability || memorySaving}
-                      onClick={loadMemory}
-                    >
-                      Reload
-                    </button>
-                    <button
-                      className="btn primary"
-                      disabled={!capability || memorySaving || !memory.revision}
-                      onClick={() => void saveMemory()}
-                    >
-                      {memorySaving ? 'Saving…' : 'Save to file'}
-                    </button>
-                  </div>
+          {memoryVisited && (
+            <div style={{ display: view === 'memory' ? 'contents' : 'none' }}>
+              {bridge && !bridge.local ? (
+                <div className="info-note">
+                  Open Memory on the desktop using its loopback address.
                 </div>
-              </div>
-              <div className="memory-panel">
-                <div className="wiki-workspace">
-                  <aside className="page-tree">
-                    <div className="tree-scroll">
-                      <button className="tree-item active">
-                        <Layers3 />
-                        <span className="tree-label">MEMORY.md</span>
-                      </button>
-                    </div>
-                    <div className="vault-card">
-                      <div className="vault-head">Markdown vault</div>
-                      <code className="vault-path">
-                        bridge-owned / memory / MEMORY.md
-                      </code>
-                      <div className="vault-sub">
-                        Revision checked · source file
-                      </div>
-                    </div>
-                  </aside>
-                  <section className="editor-pane">
-                    <div className="editor-top">
-                      <div className="editor-crumbs">
-                        <span>memory</span>
-                        <span className="slash">/</span>
-                        <span className="cur">MEMORY.md</span>
-                      </div>
-                      <span className="save-state saved">Revision checked</span>
-                    </div>
-                    <div className="editor-scroll">
-                      <div className="editor-inner">
-                        <textarea
-                          className="source-editor"
-                          value={memory.content}
-                          onChange={(event) =>
-                            setMemory((current) => ({
-                              ...current,
-                              content: event.target.value,
-                            }))
-                          }
-                          placeholder="# Memory\n\nWrite a durable note for the next harness turn."
-                          disabled={!capability || !memory.revision}
-                        />
-                      </div>
-                    </div>
-                    <div className="editor-foot">
-                      <span>{memory.content.length} characters</span>
-                      <span className="foot-path">bridge-owned MEMORY.md</span>
-                    </div>
-                  </section>
-                  <aside className="page-info">
-                    <div className="card-kicker">Memory status</div>
-                    <div className="server-row">
-                      <span>File</span>
-                      <b>{memory.path}</b>
-                    </div>
-                    <div className="server-row">
-                      <span>Revision</span>
-                      <code>
-                        {memory.revision
-                          ? `${memory.revision.slice(0, 12)}…`
-                          : 'Not loaded'}
-                      </code>
-                    </div>
-                  </aside>
-                </div>
-              </div>
-              {error && (
-                <div className="info-note" style={{ margin: 12 }}>
-                  {error}
-                </div>
+              ) : (
+                <MemoryWorkspace
+                  connected={!!bridge?.local}
+                  local={!!bridge?.local}
+                  request={bridgeRequest}
+                  selected={memoryIds}
+                  onSelect={setMemoryIds}
+                  onBack={() => setView('home')}
+                />
               )}
-            </section>
+            </div>
           )}
-
           {view === 'mcp' && (
             <section className="screen active">
               <div className="screen-body share-scroll">
@@ -1272,7 +1132,11 @@ export default function HarnessDemo() {
                   <button
                     className="btn primary"
                     onClick={() =>
-                      navigate(`${Routes.Integrations}${Routes.Model}`)
+                      window.open(
+                        `${Routes.Integrations}${Routes.Model}`,
+                        '_blank',
+                        'noopener',
+                      )
                     }
                   >
                     Open Models
