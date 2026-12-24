@@ -16,6 +16,7 @@ import {
   Layers3,
   MessageSquare,
 } from 'lucide-react';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Routes } from '@/routes-base';
 import { NativeRequest, type NativeRequestEvent } from './native-request';
@@ -228,6 +229,8 @@ export default function HarnessDemo() {
   const [memoryIds, setMemoryIds] = useState<string[]>([]);
   const [datasetText, setDatasetText] = useState('');
   const datasetIds = [...new Set(datasetText.split(/[,\s]+/).filter(Boolean))];
+  const [saveChat, setSaveChat] = useState(false);
+  const [memoryRefresh, setMemoryRefresh] = useState(0);
   const [memoryVisited, setMemoryVisited] = useState(false);
 
   const authorization = useMemo(
@@ -406,10 +409,11 @@ export default function HarnessDemo() {
         headers: { ...authorization, Origin: window.location.origin },
         body: JSON.stringify({
           provider,
-          ...(bridge?.local && { memoryIds, datasetIds }),
+          ...(bridge?.local && { memoryIds, datasetIds, saveChat }),
         }),
       });
       setSession({ id: result.sessionId, capability });
+      setSaveChat(false);
       setMemoryIds([]);
       setDatasetText('');
     } catch (cause) {
@@ -460,7 +464,8 @@ export default function HarnessDemo() {
         const event = JSON.parse(data.slice(6)) as BridgeEvent;
         if (!event.sequence || event.sequence <= cursor.current) continue;
         cursor.current = event.sequence;
-        if (event.type === 'turn_started') setTurnActive(true);
+        if (event.type === 'turn_started' || event.type === 'user_message')
+          setTurnActive(true);
         if (event.type === 'turn_completed' || event.type === 'terminal')
           setTurnActive(false);
         setEvents((current) => appendEvent(current, event));
@@ -472,10 +477,6 @@ export default function HarnessDemo() {
   async function sendMessage() {
     if (!ready || working || !message.trim()) return;
     const sent = message.trim();
-    setEvents((current) => [
-      ...current,
-      { id: `local:${Date.now()}`, type: 'user_message', text: sent },
-    ]);
     setMessage('');
     setBusy(true);
     setError('');
@@ -923,6 +924,18 @@ export default function HarnessDemo() {
                         {datasetIds.length} datasets
                       </button>
                     )}
+                    {bridge?.local && (
+                      <label className="flex items-center gap-2">
+                        <Checkbox
+                          checked={saveChat}
+                          onCheckedChange={(checked) =>
+                            setSaveChat(checked === true)
+                          }
+                        />
+                        Save the next chat’s text on this desktop after each
+                        turn
+                      </label>
+                    )}
                     <div className="section-row">
                       <h3 className="section-title">Installed harnesses</h3>
                       <span className="section-sub">
@@ -967,7 +980,9 @@ export default function HarnessDemo() {
                               </span>
                               <button
                                 className="btn ghost sm"
-                                disabled={!available || connecting || busy}
+                                disabled={
+                                  !available || connecting || busy || turnActive
+                                }
                                 onClick={() =>
                                   void startSession(provider.provider)
                                 }

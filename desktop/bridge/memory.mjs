@@ -75,6 +75,69 @@ async function atomicWrite(location, content, create = false) {
   }
 }
 
+export function createChatStore(home) {
+  const root = path.join(home, 'chats');
+  const valid = id => /^session_[a-f0-9]{24}$/.test(id);
+  async function get(id) {
+    if (!valid(id)) throw failure(400, 'Invalid chat ID');
+    await existingDirectory(root);
+    const raw = await read(path.join(root, id + '.json'), MAX_BYTES * 7);
+    if (!raw) throw failure(404, 'Saved chat unavailable');
+    const chat = JSON.parse(raw);
+    if (chat.id !== id || !Array.isArray(chat.messages)) throw failure(409, 'Invalid saved chat');
+    return chat;
+  }
+
+  async function list() {
+    await directory(root);
+    const rows = [];
+    for (const name of await readdir(root)) {
+      if (!name.endsWith('.json') || !valid(name.slice(0, -5))) continue;
+      const { id, provider, createdAt, messages } = await get(name.slice(0, -5));
+      rows.push({id, provider, createdAt, count: messages.length});
+    }
+    return rows.sort((a,b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  function recorder(id, provider, onError) {
+    const messages = [];
+    const createdAt = new Date().toISOString();
+    let writes = Promise.resolve();
+    let size = 0;
+    let changed = false;
+    let stopped = false;
+    return (event, turnId) => {
+      if (stopped) return;
+      if (event.type === 'turn_completed' || event.type === 'terminal') {
+        if (!changed) return;
+        changed = false;
+        const content = JSON.stringify({id, provider, createdAt, messages});
+        writes = writes.then(async () => {
+          await directory(root);
+          await atomicWrite(path.join(root, id + '.json'), content);
+        }).catch(() => onError('Could not save chat. Check the desktop data folder.'));
+        return;
+      }
+      if (!turnId || !['user_message','assistant_delta','assistant_message'].includes(event.type)
+          || typeof event.text !== 'string') return;
+      const role = event.type === 'user_message' ? 'user' : 'assistant';
+      const key = role === 'user' ? event.id : turnId + ':' + (event.itemId || 'assistant');
+      const previous = messages.find(message => message.id === key);
+      const append = previous && event.type === 'assistant_delta';
+      size += Buffer.byteLength(event.text) - (previous && !append ? Buffer.byteLength(previous.text) : 0);
+      if (size > MAX_BYTES || (!previous && messages.length >= 512)) {
+        stopped = true;
+        onError('Chat save limit reached. Earlier saved turns are still available.');
+        return;
+      }
+      if (previous) previous.text = append ? previous.text + event.text : event.text;
+      else messages.push({ id: key, turnId, role, text: event.text });
+      changed = true;
+    };
+  }
+  return { get, list, recorder };
+}
+
 export function createMemoryStore(home) {
   const root = path.join(path.resolve(home), 'memory');
   const archive = path.join(path.resolve(home), 'memory-history');

@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { access, mkdir, rm, stat, rmdir } from 'node:fs/promises';
 import { createScopedMcp, sessionMcpDescriptor, searchKnowledge } from './mcp.mjs';
-import { createMemoryStore } from './memory.mjs';
+import { createChatStore, createMemoryStore } from './memory.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -18,6 +18,7 @@ const BRIDGE_HOME = path.resolve(
   process.env.RAGFLOW_BRIDGE_HOME || path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'ragflow-desktop-harness'),
 );
 const memory = createMemoryStore(BRIDGE_HOME);
+const chats = createChatStore(BRIDGE_HOME);
 const listenAll = BRIDGE_HOST === '0.0.0.0';
 const ALLOWED_HOSTS = new Set(
   (process.env.RAGFLOW_BRIDGE_ALLOWED_HOSTS || (BRIDGE_HOST === '127.0.0.1' ? `localhost:${BRIDGE_PORT},127.0.0.1:${BRIDGE_PORT}` : `${BRIDGE_HOST}:${BRIDGE_PORT}`))
@@ -208,6 +209,7 @@ async function readBody(req) {
 }
 
 function publish(session, type, data = {}) {
+  const managedTurn = session.turn;
   if (session.finished && type !== 'terminal') return;
   if (session.stopping && !['terminal', 'error'].includes(type)) return;
   if (type === 'ready') {
@@ -269,6 +271,7 @@ function publish(session, type, data = {}) {
     if (stream.writableLength > LIMITS.queueBytes) stream.destroy();
     else stream.write(frame);
   }
+  session.record?.(event, managedTurn);
 }
 
 function terminateProcess(session, signal) {
@@ -394,7 +397,8 @@ function expireDetached(session) {
   }
 }
 
-async function createSession({provider, memoryIds = [], datasetIds = []}, owner) {
+async function createSession({provider, memoryIds = [], datasetIds = [], saveChat = false}, owner) {
+  if (typeof saveChat !== 'boolean' || (saveChat && !owner.local)) throw new Error('Saving requires a local browser');
   if (!Array.isArray(memoryIds) || !Array.isArray(datasetIds)) throw new Error('Invalid resource selection');
   const scoped = memoryIds.length || datasetIds.length;
   if (scoped && (!owner.local || !['127.0.0.1','0.0.0.0','localhost'].includes(BRIDGE_HOST))) {
@@ -423,6 +427,9 @@ async function createSession({provider, memoryIds = [], datasetIds = []}, owner)
     cancelTimer: null,
     child: null,
   };
+  if (saveChat) {
+    session.record = chats.recorder(session.id, provider, error => publish(session, 'error', { error }));
+  }
   if (scoped) {
     session.dispatch = createScopedMcp({memoryIds,datasetIds}, {
       readMemory: memory.get, searchMemory: memory.search, searchKnowledge,
@@ -552,6 +559,22 @@ async function handle(req, res) {
   const device = currentDevice(req);
   if (!device) return json(res, 401, { error: 'Reconnect to the bridge' });
   req.device = device;
+  if (parts[1] === 'chats') {
+    if (!device.local) return rejectBoundary(res);
+    try {
+      if (req.method === 'GET' && parts.length === 2) return json(res, 200, { chats: await chats.list() });
+      if (req.method === 'GET' && parts.length === 3) return json(res, 200, await chats.get(parts[2]));
+      if (req.method === 'POST' && parts[3] === 'compile') {
+        const chat = await chats.get(parts[2]);
+        if (!currentDevice(req)) return rejectBoundary(res);
+        const { path, skipped, reason } = await memory.compile(chat);
+        return json(res, 200, { path, skipped, reason });
+      }
+      return json(res, 404, { error: 'Unknown chat action' });
+    } catch (error) {
+      return json(res, error.status || 500, { error: error.status ? error.message : 'Saved chat unavailable' });
+    }
+  }
   if (parts[1] === 'memory') {
     if (!device.local) return rejectBoundary(res);
     const page = url.searchParams.get('page') ?? undefined;
@@ -649,7 +672,9 @@ async function handle(req, res) {
       }
       if (typeof body.message !== 'string' || !body.message.trim()) throw new Error('Message required');
       const turn = opaqueId('turn');
+      if (Buffer.byteLength(JSON.stringify(body.message)) > LIMITS.frameBytes - 4096) throw new Error('Message too large');
       session.turn = turn;
+      publish(session, 'user_message', { text: body.message, turnId: turn });
       try {
         await session.adapter.input(body.message);
       } catch (error) {
