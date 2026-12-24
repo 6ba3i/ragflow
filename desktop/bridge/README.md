@@ -25,13 +25,22 @@ Run the existing Go desktop API separately for Knowledge and Models. Use `node d
 
 ## Chats and storage
 
-- A chat uses a fresh working directory. The native process runs as the desktop user with its usual home and provider-specific environment. A separate working directory does not isolate filesystem access. Stop a turn with **Cancel** or terminate the process with **End chat**. Switching providers ends the previous chat.
+- Each new chat gets its own working directory. Saved chats reuse that path when continued. The native process runs as the desktop user with its usual home and provider-specific environment. A separate working directory does not isolate filesystem access. Stop a turn with **Cancel** or terminate the process with **End chat**. Switching providers ends the previous chat.
 - The browser retries interrupted streams using an event cursor. The bridge keeps up to 10,000 events or 8 MiB per chat and stops disconnected processes after 60 seconds. Reloading discards the browser's in-memory connection. The bridge allows 32 sessions including recently finished sessions retained for replay.
 - Native requests expire after ten minutes. Only supported one-time actions, turn-scoped permissions and non-secret questions are available. Review what the harness asks to do before accepting.
 - The data directory defaults to `$XDG_DATA_HOME/ragflow-desktop-harness`, falling back to `~/.local/share/ragflow-desktop-harness`. Set `RAGFLOW_BRIDGE_HOME` to override it. The previous temporary directory is left untouched. To reuse it explicitly, select the former `$TMPDIR/ragflow-desktop-harness` directory as the bridge home after checking ownership and permissions. Use one bridge per data directory.
-- The desktop UI enables local chat saving by default. Clear **Save new chats on this desktop** in **+ New** before choosing an agent to keep new chats out of history for this page visit. Saved chats contain user and assistant text plus provenance, up to 512 messages or 1 MiB of text. Text may contain private data. The bridge writes snapshots after turns and at orderly end of chat. Select a sidebar entry to open its read-only transcript. Chats created without saving cannot be recovered from the bridge. Native processes and context are not resumed. The harness may maintain its own history.
+- The desktop UI enables local chat saving by default. Clear **Save new chats on this desktop** in **+ New** before choosing an agent to keep new chats out of history for this page visit. Saved chats contain user and assistant text, provenance and a native session ID when available. The limit is 512 messages or 1 MiB of text. Text may contain private data. The bridge writes snapshots after turns and at orderly end of chat. Chats created without saving cannot be recovered from the bridge. The harness may maintain its own history.
 - **Copy transcript to Memory** writes the saved conversation as Markdown with source references. Manual edits protect the page from automatic replacement. Memory uses Markdown files, revision checks and snapshot history. Search returns matching lines with citations. External editors do not share the bridge write lock. Reload to reconcile changes before saving.
-- The bridge keeps saved chats, revisions and nonempty run directories until the owner removes them. Keep this directory private. The bridge removes each run's temporary subdirectory on exit.
+- The bridge keeps saved chats, revisions and nonempty run directories until the owner removes them. Keep this directory private. The bridge removes each process’s separate temporary directory on exit.
+
+## Continuing a saved chat
+
+Select a saved conversation in **Chats** to read it locally. Choose **Continue chat** to end the current idle chat and open the saved conversation in the composer with its original agent. Finish or cancel a running turn first. Follow-ups append to the same saved conversation. Only one window can write to a chat at a time.
+
+- **Resumed** means the harness reopened its native session. Codex uses persistent threads for saved chats and calls `thread/resume`. ACP uses `session/resume` or `session/load` when advertised. The bridge displays the saved messages once and sends no transcript on native resume.
+- Older chats, chats with scoped MCP access and chats whose native session cannot be reopened use a fresh session. Check the box above the composer to include saved text with the first follow-up. Long conversations include only recent text, as indicated in the composer. The agent receives that text when you send. Files, prior tool state and permissions cannot be reconstructed from text.
+- If native resume fails, use **End chat** and reopen the saved conversation to retry. Opening or closing a chat alone leaves the saved transcript unchanged. A failed first turn using saved text leaves the prior snapshot intact.
+- Memory and Knowledge access from a previous chat expires when that session ends. Selections for a new chat remain pending when continuing a saved chat.
 
 ## Agent and model selection
 
