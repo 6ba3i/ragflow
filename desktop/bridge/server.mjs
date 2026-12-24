@@ -271,7 +271,13 @@ function publish(session, type, data = {}) {
     if (stream.writableLength > LIMITS.queueBytes) stream.destroy();
     else stream.write(frame);
   }
-  session.record?.(event, managedTurn);
+  const saving = session.record?.(event, managedTurn);
+  if (saving) {
+    session.saving = saving;
+    saving.then(() => {
+      if (!session.finished && !session.stopping) publish(session, 'history_changed');
+    });
+  }
 }
 
 function terminateProcess(session, signal) {
@@ -714,6 +720,7 @@ async function handle(req, res) {
   if (req.method === 'DELETE' && parts.length === 3) {
     stopSession(session);
     sessions.delete(session.id);
+    await session.saving;
     return noContent(res);
   }
   return json(res, 404, { error: 'route not found' });

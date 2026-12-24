@@ -94,7 +94,8 @@ export function createChatStore(home) {
     for (const name of await readdir(root)) {
       if (!name.endsWith('.json') || !valid(name.slice(0, -5))) continue;
       const { id, provider, createdAt, messages } = await get(name.slice(0, -5));
-      rows.push({id, provider, createdAt, count: messages.length});
+      const title = messages.find(message => message.role === 'user')?.text;
+      rows.push({ id, provider, createdAt, count: messages.length, title: title?.slice(0, 100) });
     }
     return rows.sort((a,b) => b.createdAt.localeCompare(a.createdAt));
   }
@@ -116,6 +117,7 @@ export function createChatStore(home) {
           await directory(root);
           await atomicWrite(path.join(root, id + '.json'), content);
         }).catch(() => onError('Could not save chat. Check the desktop data folder.'));
+        return writes;
         return;
       }
       if (!turnId || !['user_message','assistant_delta','assistant_message'].includes(event.type)
