@@ -66,7 +66,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       if (pending.method === 'initialize' && !message.error) {
         initialized = true;
         sendLine(session, { jsonrpc: '2.0', method: 'initialized', params: {} });
-        request('session/new', { cwd: session.root, mcpServers: [] })
+        request('session/new', { cwd: session.root, mcpServers: session.mcp ? [session.mcp.acp] : [] })
           .then((result) => {
             sessionId = result.sessionId;
             session.ready = true;

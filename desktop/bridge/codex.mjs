@@ -56,6 +56,7 @@ export function createCodexAdapter(session, sendLine, publish) {
       approvalPolicy: 'on-request',
       cwd: session.root,
       ephemeral: true,
+      ...(session.mcp && { config: { mcp_servers: { ragflow_session: session.mcp.codex } } }),
       sandbox: 'workspace-write',
     });
     threadId = result.thread.id;

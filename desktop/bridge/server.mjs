@@ -2,6 +2,7 @@ import http from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { access, mkdir, rm, stat, rmdir } from 'node:fs/promises';
+import { createScopedMcp, sessionMcpDescriptor, searchKnowledge } from './mcp.mjs';
 import { createMemoryStore } from './memory.mjs';
 import os from 'node:os';
 import path from 'node:path';
@@ -393,7 +394,12 @@ function expireDetached(session) {
   }
 }
 
-async function createSession(provider, owner) {
+async function createSession({provider, memoryIds = [], datasetIds = []}, owner) {
+  if (!Array.isArray(memoryIds) || !Array.isArray(datasetIds)) throw new Error('Invalid resource selection');
+  const scoped = memoryIds.length || datasetIds.length;
+  if (scoped && (!owner.local || !['127.0.0.1','0.0.0.0','localhost'].includes(BRIDGE_HOST))) {
+    throw new Error('Session context requires a local desktop bridge');
+  }
   if (!PROVIDERS.includes(provider)) throw new Error('unsupported provider');
   const command = commands[provider];
   if (!await available(command)) throw new Error('Configure an executable absolute path for this provider');
@@ -417,6 +423,17 @@ async function createSession(provider, owner) {
     cancelTimer: null,
     child: null,
   };
+  if (scoped) {
+    session.dispatch = createScopedMcp({memoryIds,datasetIds}, {
+      readMemory: memory.get, searchMemory: memory.search, searchKnowledge,
+    });
+    if (datasetIds.some(id => !/^[a-zA-Z0-9_-]{1,128}$/.test(id))) throw new Error('Invalid dataset ID');
+    for (const id of memoryIds) {
+      if (!(await memory.get(id)).exists) throw new Error('Selected Memory page no longer exists');
+    }
+    session.mcpKey = randomBytes(32).toString('base64url');
+    session.mcp = sessionMcpDescriptor(`http://127.0.0.1:${BRIDGE_PORT}/v1/sessions/${session.id}/mcp`, session.mcpKey);
+  }
   const { env, tmp } = sessionEnvironment(session);
   await mkdir(tmp, { recursive: true, mode: 0o700 });
   if (stopping || !devices.has(owner.id) || sessions.size >= 32) {
@@ -489,6 +506,20 @@ async function handle(req, res) {
   applyCors(req, res);
   const url = new URL(req.url, `http://${req.headers.host || `${BRIDGE_HOST}:${BRIDGE_PORT}`}`);
   const parts = url.pathname.split('/').filter(Boolean);
+  if (req.method === 'POST' && /^\/v1\/sessions\/session_[a-f0-9]{24}\/mcp$/.test(url.pathname)) {
+    const session = sessions.get(parts[2]);
+    if (req.socket.remoteAddress !== '127.0.0.1' || req.headers.origin ||
+        !session?.dispatch || !session.owner.local ||
+        !secureEquals(req.headers.authorization || '', 'Bearer ' + session.mcpKey)) return rejectBoundary(res);
+    req.device = session.owner;
+    const message = await readBody(req);
+    const active = () => !session.finished && !session.stopping && session.owner.expires > Date.now()
+      && devices.has(session.owner.id) && sessions.has(session.id);
+    if (!active()) return rejectBoundary(res);
+    const reply = await session.dispatch(message);
+    if (!active()) return rejectBoundary(res);
+    return json(res, 200, reply);
+  }
   if (req.method === 'OPTIONS') {
     if (!requireBoundary(req, res)) return;
     return noContent(res);
@@ -564,7 +595,7 @@ async function handle(req, res) {
   if (req.method === 'POST' && url.pathname === '/v1/sessions') {
     try {
       const body = await readBody(req);
-      const session = await createSession(body.provider, device);
+      const session = await createSession(body, device);
       return json(res, 201, { sessionId: session.id, generation: session.generation });
     } catch (error) {
       return json(res, 400, { error: error.message });
