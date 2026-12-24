@@ -1,0 +1,9 @@
+# RAGFlow Desktop harness bridge
+
+This dependency-free Node process is the local process boundary for user-installed harnesses. It does not contain or distribute a harness runtime.
+
+The bridge requires `RAGFLOW_BRIDGE_BOOTSTRAP_TOKEN` and keeps the resulting per-run capability in memory. Requests require an exact configured `Host` and `Origin`, then use the capability in an Authorization header.
+
+Provider executable paths are supplied by the operator through `RAGFLOW_BRIDGE_CODEX_BIN`, `RAGFLOW_BRIDGE_CODEBUDDY_BIN` and `RAGFLOW_BRIDGE_DSH_BIN`. Arguments are fixed by the bridge and may be overridden only through the corresponding JSON array environment variables during controlled development.
+
+The bridge creates a fresh session directory, uses a minimal environment, separates protocol stdout from diagnostics stderr and bounds frames, queues, diagnostics and shutdown. Provider-specific protocol adapters and approval registration are added in later phases.

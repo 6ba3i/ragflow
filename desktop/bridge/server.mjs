@@ -1,0 +1,449 @@
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+import { URL } from 'node:url';
+
+const BRIDGE_HOST = process.env.RAGFLOW_BRIDGE_HOST || '127.0.0.1';
+const BRIDGE_PORT = Number.parseInt(process.env.RAGFLOW_BRIDGE_PORT || '43174', 10);
+const BRIDGE_HOME = path.resolve(
+  process.env.RAGFLOW_BRIDGE_HOME || path.join(os.tmpdir(), 'ragflow-desktop-harness'),
+);
+const BOOTSTRAP_TOKEN = process.env.RAGFLOW_BRIDGE_BOOTSTRAP_TOKEN || '';
+const ALLOWED_HOSTS = new Set(
+  (process.env.RAGFLOW_BRIDGE_ALLOWED_HOSTS || `${BRIDGE_HOST}:${BRIDGE_PORT}`)
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean),
+);
+const ALLOWED_ORIGINS = new Set(
+  (process.env.RAGFLOW_BRIDGE_ALLOWED_ORIGINS || 'http://127.0.0.1:15173')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean),
+);
+
+const LIMITS = Object.freeze({
+  frameBytes: 1 * 1024 * 1024,
+  queueBytes: 8 * 1024 * 1024,
+  stderrBytes: 256 * 1024,
+  startMs: 30_000,
+  approvalMs: 10 * 60_000,
+  cancelMs: 5_000,
+  shutdownMs: 5_000,
+  bodyBytes: 1 * 1024 * 1024,
+});
+
+const PROVIDERS = ['codex', 'codebuddy', 'dsh'];
+const sessions = new Map();
+let bootstrapUsed = false;
+let capability = null;
+let stopping = false;
+
+function parseArgs(name, fallback) {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  try {
+    const value = JSON.parse(raw);
+    if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+      throw new Error('arguments must be a string array');
+    }
+    return value;
+  } catch (error) {
+    throw new Error(`${name} is invalid: ${error.message}`);
+  }
+}
+
+const commands = {
+  codex: {
+    executable: process.env.RAGFLOW_BRIDGE_CODEX_BIN || '',
+    args: parseArgs('RAGFLOW_BRIDGE_CODEX_ARGS', ['app-server']),
+  },
+  codebuddy: {
+    executable: process.env.RAGFLOW_BRIDGE_CODEBUDDY_BIN || '',
+    args: parseArgs('RAGFLOW_BRIDGE_CODEBUDDY_ARGS', ['--acp']),
+  },
+  dsh: {
+    executable: process.env.RAGFLOW_BRIDGE_DSH_BIN || '',
+    args: parseArgs('RAGFLOW_BRIDGE_DSH_ARGS', ['--profile', 'acp']),
+  },
+};
+
+if (!Number.isInteger(BRIDGE_PORT) || BRIDGE_PORT < 1 || BRIDGE_PORT > 65535) {
+  throw new Error('RAGFLOW_BRIDGE_PORT must be a valid TCP port');
+}
+if (!BOOTSTRAP_TOKEN) {
+  throw new Error('RAGFLOW_BRIDGE_BOOTSTRAP_TOKEN is required');
+}
+
+function json(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+function noContent(res, status = 204) {
+  res.writeHead(status, { 'cache-control': 'no-store' });
+  res.end();
+}
+
+function opaqueId(prefix) {
+  return `${prefix}_${randomBytes(12).toString('hex')}`;
+}
+
+function secureEquals(left, right) {
+  const leftBytes = Buffer.from(left);
+  const rightBytes = Buffer.from(right);
+  return leftBytes.length === rightBytes.length && timingSafeEqual(leftBytes, rightBytes);
+}
+
+function requestOriginAllowed(req) {
+  const host = req.headers.host || '';
+  const origin = req.headers.origin || '';
+  return ALLOWED_HOSTS.has(host) && ALLOWED_ORIGINS.has(origin);
+}
+
+function rejectBoundary(res) {
+  json(res, 403, { error: 'bridge boundary rejected' });
+}
+
+function requireBoundary(req, res) {
+  if (!requestOriginAllowed(req)) {
+    rejectBoundary(res);
+    return false;
+  }
+  return true;
+}
+
+function requireCapability(req, res) {
+  if (!requireBoundary(req, res)) return false;
+  const authorization = req.headers.authorization || '';
+  const presented = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+  if (!capability || !presented || !secureEquals(presented, capability)) {
+    json(res, 401, { error: 'bridge capability rejected' });
+    return false;
+  }
+  return true;
+}
+
+function safeSession(sessionId, res) {
+  const session = sessions.get(sessionId);
+  if (!session) {
+    json(res, 404, { error: 'session not found' });
+    return null;
+  }
+  return session;
+}
+
+async function readBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > LIMITS.bodyBytes) throw new Error('request body too large');
+    chunks.push(chunk);
+  }
+  if (size === 0) return {};
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+  return JSON.parse(text);
+}
+
+function publish(session, type, data = {}) {
+  const event = {
+    id: `${session.id}:${++session.sequence}`,
+    type,
+    sessionId: session.id,
+    generation: session.generation,
+    ...data,
+  };
+  const encoded = JSON.stringify(event);
+  const bytes = Buffer.byteLength(encoded);
+  if (bytes > LIMITS.frameBytes || session.queueBytes + bytes > LIMITS.queueBytes) {
+    if (!session.failing) failSession(session, 'bridge event limit exceeded');
+    return;
+  }
+  session.events.push(event);
+  session.queueBytes += bytes;
+  for (const stream of session.streams) {
+    stream.write(`id: ${event.id}\ndata: ${encoded}\n\n`);
+  }
+}
+
+function terminateProcess(session, signal) {
+  if (!session.child || session.child.exitCode !== null || session.child.signalCode) return;
+  try {
+    if (process.platform !== 'win32' && session.child.pid) {
+      process.kill(-session.child.pid, signal);
+    } else {
+      session.child.kill(signal);
+    }
+  } catch {
+    try {
+      session.child.kill(signal);
+    } catch {
+      // The process already exited.
+    }
+  }
+}
+
+function finishSession(session, reason, code = null, signal = null) {
+  if (session.finished) return;
+  session.finished = true;
+  session.state = reason === 'completed' ? 'completed' : 'failed';
+  publish(session, 'terminal', { reason, code, signal });
+  for (const stream of session.streams) stream.end();
+  session.streams.clear();
+}
+
+function failSession(session, reason) {
+  if (session.finished || session.failing) return;
+  session.failing = true;
+  session.state = 'failed';
+  publish(session, 'error', { error: reason });
+  terminateProcess(session, 'SIGTERM');
+  setTimeout(() => terminateProcess(session, 'SIGKILL'), LIMITS.shutdownMs).unref();
+}
+
+function attachProcess(session) {
+  const { child } = session;
+  let stdoutBuffer = Buffer.alloc(0);
+  child.stdout.on('data', (chunk) => {
+    stdoutBuffer = Buffer.concat([stdoutBuffer, chunk]);
+    if (stdoutBuffer.length > LIMITS.frameBytes) {
+      failSession(session, 'protocol frame limit exceeded');
+      return;
+    }
+    while (true) {
+      const newline = stdoutBuffer.indexOf(0x0a);
+      if (newline < 0) break;
+      const line = stdoutBuffer.subarray(0, newline);
+      stdoutBuffer = stdoutBuffer.subarray(newline + 1);
+      if (line.length > LIMITS.frameBytes) {
+        failSession(session, 'protocol frame limit exceeded');
+        return;
+      }
+      try {
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(line).trim();
+        if (!text) continue;
+        publish(session, 'protocol', { data: JSON.parse(text) });
+      } catch {
+        failSession(session, 'malformed protocol event');
+        return;
+      }
+    }
+  });
+  child.stderr.on('data', (chunk) => {
+    session.stderrBytes += chunk.length;
+    if (session.stderrBytes > LIMITS.stderrBytes) failSession(session, 'diagnostic limit exceeded');
+  });
+  child.once('error', () => failSession(session, 'provider process failed to start'));
+  child.once('exit', (code, signal) => finishSession(session, code === 0 ? 'completed' : 'failed', code, signal));
+}
+
+function sessionEnvironment(session) {
+  const home = path.join(session.root, 'home');
+  const tmp = path.join(session.root, 'tmp');
+  const env = {
+    PATH: process.env.PATH || '',
+    LANG: process.env.LANG || 'C',
+    LC_ALL: process.env.LC_ALL || 'C',
+    TERM: 'dumb',
+    HOME: home,
+    TMPDIR: tmp,
+  };
+  if (session.provider === 'codex') env.CODEX_HOME = path.join(home, 'codex');
+  return { env, home, tmp };
+}
+
+async function createSession(provider) {
+  if (!PROVIDERS.includes(provider)) throw new Error('unsupported provider');
+  const command = commands[provider];
+  if (!command.executable) throw new Error('provider executable is not configured');
+  const session = {
+    id: opaqueId('session'),
+    provider,
+    generation: opaqueId('generation'),
+    root: path.join(BRIDGE_HOME, opaqueId('run')),
+    state: 'starting',
+    sequence: 0,
+    queueBytes: 0,
+    events: [],
+    streams: new Set(),
+    pendingApprovals: new Map(),
+    stderrBytes: 0,
+    finished: false,
+    failing: false,
+    spawned: false,
+    child: null,
+  };
+  const { env, home, tmp } = sessionEnvironment(session);
+  await mkdir(home, { recursive: true, mode: 0o700 });
+  await mkdir(tmp, { recursive: true, mode: 0o700 });
+  await mkdir(session.root, { recursive: true, mode: 0o700 });
+  session.child = spawn(command.executable, command.args, {
+    cwd: session.root,
+    env,
+    shell: false,
+    detached: process.platform !== 'win32',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  sessions.set(session.id, session);
+  const startTimer = setTimeout(() => {
+    if (!session.spawned && !session.finished) failSession(session, 'provider start deadline exceeded');
+  }, LIMITS.startMs);
+  startTimer.unref();
+  session.child.once('spawn', () => {
+    session.spawned = true;
+    clearTimeout(startTimer);
+  });
+  attachProcess(session);
+  publish(session, 'started', { provider });
+  session.state = 'running';
+  return session;
+}
+
+function sendLine(session, payload) {
+  if (!session.child || session.finished || !session.child.stdin.writable) {
+    throw new Error('session is not writable');
+  }
+  const line = `${JSON.stringify(payload)}\n`;
+  if (Buffer.byteLength(line) > LIMITS.frameBytes) throw new Error('protocol frame limit exceeded');
+  session.child.stdin.write(line);
+}
+
+function cancelSession(session) {
+  if (session.finished) return;
+  publish(session, 'cancel_requested');
+  terminateProcess(session, 'SIGINT');
+  setTimeout(() => {
+    if (!session.finished) terminateProcess(session, 'SIGTERM');
+  }, LIMITS.cancelMs).unref();
+}
+
+async function handle(req, res) {
+  const url = new URL(req.url, `http://${req.headers.host || `${BRIDGE_HOST}:${BRIDGE_PORT}`}`);
+  const parts = url.pathname.split('/').filter(Boolean);
+  if (req.method === 'OPTIONS') return noContent(res);
+  if (req.method === 'GET' && url.pathname === '/health') {
+    return json(res, 200, { ok: true, service: 'ragflow-desktop-harness-bridge' });
+  }
+  if (req.method === 'POST' && url.pathname === '/v1/bootstrap') {
+    if (!requireBoundary(req, res)) return;
+    const presented = req.headers['x-ragflow-bridge-bootstrap'] || '';
+    if (bootstrapUsed || !secureEquals(presented, BOOTSTRAP_TOKEN)) {
+      return json(res, 401, { error: 'bootstrap rejected' });
+    }
+    bootstrapUsed = true;
+    capability = randomBytes(32).toString('base64url');
+    return json(res, 200, { capability });
+  }
+  if (parts[0] !== 'v1' || !requireCapability(req, res)) return;
+  if (req.method === 'GET' && url.pathname === '/v1/providers') {
+    return json(res, 200, {
+      providers: PROVIDERS.map((provider) => ({
+        provider,
+        configured: Boolean(commands[provider].executable),
+      })),
+    });
+  }
+  if (req.method === 'POST' && url.pathname === '/v1/sessions') {
+    try {
+      const body = await readBody(req);
+      const session = await createSession(body.provider);
+      return json(res, 201, { sessionId: session.id, generation: session.generation });
+    } catch (error) {
+      return json(res, 400, { error: error.message });
+    }
+  }
+  if (parts[1] !== 'sessions') return json(res, 404, { error: 'route not found' });
+  const sessionId = parts[2];
+  const session = safeSession(sessionId, res);
+  if (!session) return;
+  if (req.method === 'GET' && parts[3] === 'events') {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store',
+      connection: 'keep-alive',
+    });
+    const since = Number.parseInt(url.searchParams.get('since') || '0', 10) || 0;
+    for (const event of session.events) {
+      if (event.id.endsWith(`:${event.id.split(':').pop()}`) && Number(event.id.split(':').pop()) > since) {
+        const encoded = JSON.stringify(event);
+        res.write(`id: ${event.id}\ndata: ${encoded}\n\n`);
+      }
+    }
+    session.streams.add(res);
+    req.on('close', () => session.streams.delete(res));
+    return;
+  }
+  if (req.method === 'GET' && parts.length === 3) {
+    return json(res, 200, {
+      sessionId: session.id,
+      provider: session.provider,
+      generation: session.generation,
+      state: session.state,
+    });
+  }
+  if (req.method === 'POST' && parts[3] === 'input') {
+    try {
+      const body = await readBody(req);
+      sendLine(session, body.message ?? body);
+      return noContent(res);
+    } catch (error) {
+      return json(res, 400, { error: error.message });
+    }
+  }
+  if (req.method === 'POST' && parts[3] === 'cancel') {
+    cancelSession(session);
+    return noContent(res);
+  }
+  if (req.method === 'POST' && parts[3] === 'approval') {
+    try {
+      const body = await readBody(req);
+      if (typeof body.requestId !== 'string' || typeof body.decision !== 'boolean') {
+        return json(res, 400, { error: 'invalid approval decision' });
+      }
+      const pending = session.pendingApprovals.get(body.requestId);
+      if (!pending || pending.generation !== session.generation || pending.used) {
+        return json(res, 409, { error: 'approval request is stale or unknown' });
+      }
+      pending.used = true;
+      session.pendingApprovals.delete(body.requestId);
+      publish(session, 'approval_decision', { requestId: body.requestId, decision: body.decision });
+      return noContent(res);
+    } catch (error) {
+      return json(res, 400, { error: error.message });
+    }
+  }
+  if (req.method === 'DELETE' && parts.length === 3) {
+    cancelSession(session);
+    sessions.delete(session.id);
+    return noContent(res);
+  }
+  return json(res, 404, { error: 'route not found' });
+}
+
+const server = http.createServer((req, res) => {
+  handle(req, res).catch(() => json(res, 400, { error: 'invalid bridge request' }));
+});
+
+async function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  for (const session of sessions.values()) cancelSession(session);
+  await new Promise((resolve) => server.close(resolve));
+}
+
+process.once('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);
+await mkdir(BRIDGE_HOME, { recursive: true, mode: 0o700 });
+server.listen(BRIDGE_PORT, BRIDGE_HOST, () => {
+  process.stderr.write(`RAGFlow bridge listening on ${BRIDGE_HOST}:${BRIDGE_PORT}\n`);
+});
