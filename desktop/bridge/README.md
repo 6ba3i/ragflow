@@ -29,9 +29,15 @@ Run the existing Go desktop API separately for Knowledge and Models. The preview
 - The browser retries interrupted streams using an event cursor. The bridge keeps up to 10,000 events or 8 MiB per chat and stops disconnected processes after 60 seconds. Reloading discards the browser's in-memory connection. The bridge allows 32 sessions including recently finished sessions retained for replay.
 - Native requests expire after ten minutes. Only supported one-time actions, turn-scoped permissions and non-secret questions are available. Review what the harness asks to do before accepting.
 - The data directory defaults to `$XDG_DATA_HOME/ragflow-desktop-harness`, falling back to `~/.local/share/ragflow-desktop-harness`. Set `RAGFLOW_BRIDGE_HOME` to override it. The previous temporary directory is left untouched. To reuse it explicitly, select the former `$TMPDIR/ragflow-desktop-harness` directory as the bridge home after checking ownership and permissions. Use one bridge per data directory.
-- Local chat saving is opt-in per session. Saved chats contain user and assistant text plus provenance, up to 512 messages or 1 MiB of text. Text may contain private data. The bridge writes snapshots after turns and at orderly end of chat. **Saved chats** opens read-only history. Native processes and context are not resumed. The harness may maintain its own history.
+- The desktop UI enables local chat saving by default. Clear **Save new chats on this desktop** in **+ New** before choosing an agent to keep new chats out of history for this page visit. Saved chats contain user and assistant text plus provenance, up to 512 messages or 1 MiB of text. Text may contain private data. The bridge writes snapshots after turns and at orderly end of chat. Select a sidebar entry to open its read-only transcript. Chats created without saving cannot be recovered from the bridge. Native processes and context are not resumed. The harness may maintain its own history.
 - **Copy transcript to Memory** writes the saved conversation as Markdown with source references. Manual edits protect the page from automatic replacement. Memory uses Markdown files, revision checks and snapshot history. Search returns matching lines with citations. External editors do not share the bridge write lock. Reload to reconcile changes before saving.
 - The bridge keeps saved chats, revisions and nonempty run directories until the owner removes them. Keep this directory private. The bridge removes each run's temporary subdirectory on exit.
+
+## Agent and model selection
+
+Choose **+ New** to pick Codex, CodeBuddy or DeepSeek Harness. Selecting an agent ends the current session. Opening the picker alone keeps the current chat running.
+
+The model control below the message box lists models reported by the active harness. Codex uses `model/list` and passes a selection on the next `turn/start`. ACP uses the model configuration option or the session model list when provided. A harness that supplies no choices keeps its default. The bridge does not edit provider configuration files.
 
 ## Session context
 
