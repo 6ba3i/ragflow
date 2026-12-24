@@ -526,22 +526,16 @@ async function handle(req, res) {
   if (req.method === 'POST' && parts[3] === 'approval') {
     try {
       const body = await readBody(req);
-      if (typeof body.requestId !== 'string' || typeof body.decision !== 'boolean') {
-        if (typeof body.requestId !== 'string' || typeof body.decision !== 'string') {
-          return json(res, 400, { error: 'invalid approval decision' });
-        }
-      }
       const pending = session.pendingApprovals.get(body.requestId);
-      if (!pending || pending.generation !== session.generation || pending.used) {
+      if (!pending || pending.kind !== 'approval' || pending.generation !== session.generation || session.finished) {
         return json(res, 409, { error: 'approval request is stale or unknown' });
       }
-      pending.used = true;
+      if (typeof body.decision !== 'string' && typeof body.decision?.optionId !== 'string') {
+        return json(res, 400, { error: 'invalid approval decision' });
+      }
+      pending.respond(body.decision);
       session.pendingApprovals.delete(body.requestId);
-      const decision = typeof body.decision === 'boolean'
-        ? (body.decision ? 'accept' : 'decline')
-        : body.decision;
-      if (pending.respond) pending.respond(decision);
-      publish(session, 'approval_decision', { requestId: body.requestId, decision });
+      publish(session, 'approval_decision', { requestId: body.requestId });
       return noContent(res);
     } catch (error) {
       return json(res, 400, { error: error.message });

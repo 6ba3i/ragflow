@@ -29,29 +29,22 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
 
   function permissionRequest(id, params) {
     const requestId = `${session.id}:permission:${id}`;
+    const options = (params.options || []).filter(({ kind, optionId }) =>
+      ['allow_once', 'reject_once'].includes(kind) && typeof optionId === 'string');
     session.pendingApprovals.set(requestId, {
       generation: session.generation,
       kind: 'approval',
-      used: false,
-      respond: (decision) => {
-        if (decision === 'cancel') {
-          response(id, { outcome: { outcome: 'cancelled' } });
-          return;
-        }
-        const selected = params.options?.find((option) => {
-          const allow = decision === 'accept' || decision === 'acceptForSession';
-          return Boolean(option.kind === (allow ? 'allow_once' : 'reject_once'));
-        }) || params.options?.[0];
-        response(id, { outcome: selected ? { outcome: 'selected', optionId: selected.optionId } : { outcome: 'cancelled' } });
+      respond(decision) {
+        const selected = options.find(({ optionId }) => decision?.optionId === optionId);
+        response(id, { outcome: selected
+          ? { outcome: 'selected', optionId: selected.optionId }
+          : { outcome: 'cancelled' } });
       },
     });
     publish(session, 'approval_request', {
       requestId,
       nativeMethod: 'session/request_permission',
-      params: {
-        toolCall: params.toolCall || null,
-        options: params.options || [],
-      },
+      params: { tool: params.toolCall?.title, kind: params.toolCall?.kind, options },
     });
   }
 
