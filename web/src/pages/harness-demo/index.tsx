@@ -533,7 +533,19 @@ export default function HarnessDemo() {
         if (!event.sequence || event.sequence <= cursor.current) continue;
         cursor.current = event.sequence;
         if (event.type === 'models') {
-          setModels(event as BridgeEvent & Models);
+          const { choices, currentModel } = event as BridgeEvent & Models;
+          setModels({
+            currentModel,
+            choices: choices.map((option) =>
+              choices.some(
+                (other) =>
+                  other.value !== option.value && other.label === option.label,
+              )
+                ? { ...option, label: `${option.label} (${option.value})` }
+                : option,
+            ),
+          });
+
           continue;
         }
         if (event.type === 'history_changed') {
@@ -948,6 +960,7 @@ export default function HarnessDemo() {
                                 Chat model
                               </label>
                               <SelectWithSearch
+                                key={selecting ? 'changing' : sessionId}
                                 triggerId="harness-model"
                                 triggerClassName="h-8 w-[min(190px,48vw)] text-xs"
                                 options={
