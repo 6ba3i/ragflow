@@ -227,7 +227,7 @@ func Run(ctx context.Context, serverName string, arguments *bootstrap.ServerArgs
 	defer cancelRequests()
 
 	// Create HTTP server with timeouts to prevent slow clients from blocking shutdown
-	addr := fmt.Sprintf(":%d", apiServerConfig.HTTPPort)
+	addr := fmt.Sprintf("127.0.0.1:%d", apiServerConfig.HTTPPort)
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           ginEngine,

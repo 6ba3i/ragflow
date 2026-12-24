@@ -80,19 +80,27 @@ export default defineConfig(async ({ mode, command }) => {
   const desktopTarget = await resolveDesktopTarget(mode, command, env);
 
   // The frontend serves only the Go backend.
+  const apiProxyTarget =
+    process.env.VITE_API_PROXY_TARGET ||
+    env.VITE_API_PROXY_TARGET ||
+    'http://127.0.0.1:9380/';
+  const adminProxyTarget =
+    process.env.VITE_ADMIN_PROXY_TARGET ||
+    env.VITE_ADMIN_PROXY_TARGET ||
+    'http://127.0.0.1:9381/';
   const proxy = {
     '/api/v1/admin': {
-      target: 'http://127.0.0.1:9381/',
+      target: adminProxyTarget,
       changeOrigin: true,
       ws: true,
     },
     '/api': {
-      target: 'http://127.0.0.1:9380/',
+      target: apiProxyTarget,
       changeOrigin: true,
       ws: true,
     },
     '/v1': {
-      target: 'http://127.0.0.1:9380/',
+      target: apiProxyTarget,
       changeOrigin: true,
       ws: true,
     },
