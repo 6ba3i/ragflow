@@ -32,13 +32,18 @@ const routeConfigOptions = [
     layout: false,
   },
   {
+    path: Routes.HarnessDemo,
+    layout: false,
+    Component: () => import('@/pages/harness-demo'),
+  },
+  {
     path: Routes.Root,
     layout: false,
     Component: () => import('@/layouts/root-layout'),
     children: [
       {
         path: Routes.Root,
-        Component: () => import('@/pages/home'),
+        element: <Navigate to={Routes.HarnessDemo} replace />,
       },
     ],
   },
@@ -138,10 +143,6 @@ const routeConfigOptions = [
       {
         Component: () => import('@/layouts/nav-group-layout'),
         children: [
-          {
-            path: Routes.HarnessDemo,
-            Component: () => import('@/pages/harness-demo'),
-          },
           {
             path: Routes.Chats,
             Component: () => import('@/pages/next-chats'),

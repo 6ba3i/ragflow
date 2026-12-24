@@ -1,9 +1,21 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router';
+import {
+  Bot,
+  Cable,
+  Cpu,
+  Database,
+  Layers3,
+  MessageSquare,
+  Sparkles,
+} from 'lucide-react';
 import { Routes } from '@/routes-base';
+import './styles.css';
+
+type ProviderName = 'codex' | 'codebuddy' | 'dsh';
 
 type Provider = {
-  provider: 'codex' | 'codebuddy' | 'dsh';
+  provider: ProviderName;
   configured: boolean;
 };
 
@@ -24,13 +36,32 @@ type MemoryDocument = {
   revision: string;
 };
 
-const providerLabels: Record<Provider['provider'], string> = {
-  codex: 'Codex app-server',
-  codebuddy: 'CodeBuddy / WorkBuddy ACP',
-  dsh: 'DeepSeek Harness ACP',
-};
+type View = 'home' | 'harnesses' | 'memory' | 'mcp' | 'models';
 
 const bridgeUrl = import.meta.env.VITE_BRIDGE_URL || 'http://127.0.0.1:43174';
+const knownProviders: Provider[] = [
+  { provider: 'codex', configured: false },
+  { provider: 'codebuddy', configured: false },
+  { provider: 'dsh', configured: false },
+];
+
+const providerLabels: Record<ProviderName, string> = {
+  codex: 'Codex',
+  codebuddy: 'CodeBuddy / WorkBuddy',
+  dsh: 'DeepSeek Harness',
+};
+
+const providerProtocols: Record<ProviderName, string> = {
+  codex: 'Codex App Server',
+  codebuddy: 'Agent Client Protocol',
+  dsh: 'Agent Client Protocol',
+};
+
+const providerInitials: Record<ProviderName, string> = {
+  codex: 'CX',
+  codebuddy: 'CB',
+  dsh: 'DS',
+};
 
 function eventText(event: BridgeEvent) {
   if (typeof event.error === 'string') return event.error;
@@ -51,21 +82,44 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const body = await response.text();
   const payload = body ? JSON.parse(body) : null;
-  if (!response.ok)
+  if (!response.ok) {
     throw new Error(
       payload?.error || `Bridge request failed (${response.status})`,
     );
+  }
   return payload as T;
+}
+
+function NavButton({
+  active,
+  icon,
+  label,
+  tail,
+  onClick,
+}: {
+  active: boolean;
+  icon: ReactNode;
+  label: string;
+  tail?: string;
+  onClick: () => void;
+}) {
+  return (
+    <button className={`nav-item ${active ? 'active' : ''}`} onClick={onClick}>
+      {icon}
+      <span>{label}</span>
+      {tail && <span className="nav-tail">{tail}</span>}
+    </button>
+  );
 }
 
 export default function HarnessDemo() {
   const navigate = useNavigate();
-  const [workspace, setWorkspace] = useState<'chat' | 'memory'>('chat');
+  const [view, setView] = useState<View>('home');
   const [bootstrapToken, setBootstrapToken] = useState('');
   const [capability, setCapability] = useState('');
   const [providers, setProviders] = useState<Provider[]>([]);
   const [selectedProvider, setSelectedProvider] =
-    useState<Provider['provider']>('codex');
+    useState<ProviderName>('codex');
   const [sessionId, setSessionId] = useState('');
   const [events, setEvents] = useState<BridgeEvent[]>([]);
   const [message, setMessage] = useState('');
@@ -82,6 +136,10 @@ export default function HarnessDemo() {
     () => ({ Authorization: `Bearer ${capability}` }),
     [capability],
   );
+  const displayedProviders = providers.length ? providers : knownProviders;
+  const connectedCount = providers.filter(
+    (provider) => provider.configured,
+  ).length;
 
   async function loadMemory(token = capability) {
     if (!token) return;
@@ -126,38 +184,17 @@ export default function HarnessDemo() {
     }
   }
 
-  async function saveMemory() {
-    setMemorySaving(true);
-    setError('');
-    try {
-      const result = await request<{ path: string; revision: string }>(
-        '/v1/memory',
-        {
-          method: 'PUT',
-          headers: { ...authorization, Origin: window.location.origin },
-          body: JSON.stringify({
-            content: memory.content,
-            revision: memory.revision,
-          }),
-        },
-      );
-      setMemory((current) => ({ ...current, ...result }));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Memory save failed');
-    } finally {
-      setMemorySaving(false);
-    }
-  }
-
-  async function startSession() {
+  async function startSession(provider = selectedProvider) {
     setBusy(true);
     setError('');
     setEvents([]);
+    setView('home');
+    setSelectedProvider(provider);
     try {
       const result = await request<{ sessionId: string }>('/v1/sessions', {
         method: 'POST',
         headers: { ...authorization, Origin: window.location.origin },
-        body: JSON.stringify({ provider: selectedProvider }),
+        body: JSON.stringify({ provider }),
       });
       setSessionId(result.sessionId);
       void consumeEvents(result.sessionId, capability).catch((cause) => {
@@ -204,15 +241,20 @@ export default function HarnessDemo() {
 
   async function sendMessage() {
     if (!sessionId || !message.trim()) return;
+    const sent = message.trim();
+    setEvents((current) => [
+      ...current,
+      { id: `local:${Date.now()}`, type: 'user_message', text: sent },
+    ]);
+    setMessage('');
     setBusy(true);
     setError('');
     try {
       await request(`/v1/sessions/${sessionId}/input`, {
         method: 'POST',
         headers: { ...authorization, Origin: window.location.origin },
-        body: JSON.stringify({ message }),
+        body: JSON.stringify({ message: sent }),
       });
-      setMessage('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Message failed');
     } finally {
@@ -228,232 +270,696 @@ export default function HarnessDemo() {
     });
   }
 
+  async function saveMemory() {
+    setMemorySaving(true);
+    setError('');
+    try {
+      const result = await request<{ path: string; revision: string }>(
+        '/v1/memory',
+        {
+          method: 'PUT',
+          headers: { ...authorization, Origin: window.location.origin },
+          body: JSON.stringify({
+            content: memory.content,
+            revision: memory.revision,
+          }),
+        },
+      );
+      setMemory((current) => ({ ...current, ...result }));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Memory save failed');
+    } finally {
+      setMemorySaving(false);
+    }
+  }
+
+  function openKnowledge() {
+    navigate(Routes.Datasets);
+  }
+
   return (
-    <div className="h-full overflow-y-auto bg-[#f7f7f8] p-6 text-[#242329]">
-      <div className="mx-auto grid max-w-6xl gap-5 lg:grid-cols-[250px_1fr]">
-        <aside className="rounded-2xl border border-[#e7e7eb] bg-white p-5 shadow-sm">
-          <div className="mb-7 flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#25252c] text-sm font-semibold text-white">
-              R
-            </div>
-            <div>
-              <div className="font-semibold">RAGFlow Desktop</div>
-              <div className="text-xs text-[#8b8b95]">Harness workspace</div>
+    <div className="window">
+      <div className="app-shell">
+        <aside className="app-sidebar">
+          <div className="side-brand">
+            <div className="brand-mark">R</div>
+            <div className="brand-text">
+              <div className="brand-name">RAGFlow</div>
+              <div className="brand-sub">Desktop · Local</div>
             </div>
           </div>
-          <div className="mb-3 text-xs font-semibold uppercase tracking-wider text-[#a0a0aa]">
-            Workspace
-          </div>
-          <button
-            className={`w-full rounded-xl px-3 py-2.5 text-left text-sm font-medium ${workspace === 'chat' ? 'bg-[#f0efff] text-[#5c51b8]' : 'text-[#6d6d77] hover:text-[#5c51b8]'}`}
-            onClick={() => setWorkspace('chat')}
-          >
-            Chat with harnesses
-          </button>
-          <button
-            className={`mt-2 w-full rounded-xl px-3 py-2.5 text-left text-sm font-medium ${workspace === 'memory' ? 'bg-[#f0efff] text-[#5c51b8]' : 'text-[#6d6d77] hover:text-[#5c51b8]'}`}
+          <div className="nav-label">Workspace</div>
+          <NavButton
+            active={view === 'home'}
+            label="Home"
+            tail="Chat"
+            icon={<MessageSquare />}
+            onClick={() => setView('home')}
+          />
+          <NavButton
+            active={view === 'memory'}
+            label="Memory"
+            tail="Wiki"
+            icon={<Layers3 />}
             onClick={() => {
-              setWorkspace('memory');
+              setView('memory');
               void loadMemory();
             }}
-          >
-            Memory
-          </button>
+          />
+          <NavButton
+            active={false}
+            label="Knowledge"
+            icon={<Database />}
+            onClick={openKnowledge}
+          />
+          <NavButton
+            active={false}
+            label="Studio"
+            icon={<Sparkles />}
+            onClick={() => navigate(Routes.Agents)}
+          />
+          <div className="nav-label">Integrations</div>
+          <NavButton
+            active={view === 'models'}
+            label="Models"
+            icon={<Cpu />}
+            onClick={() => setView('models')}
+          />
+          <NavButton
+            active={view === 'mcp'}
+            label="MCP"
+            icon={<Cable />}
+            onClick={() => setView('mcp')}
+          />
+          <NavButton
+            active={view === 'harnesses'}
+            label="Harnesses"
+            icon={<Bot />}
+            onClick={() => setView('harnesses')}
+          />
+          <div className="side-spacer" />
           <button
-            className="w-full px-3 py-2.5 text-left text-sm text-[#6d6d77] hover:text-[#5c51b8]"
-            onClick={() => navigate(Routes.Datasets)}
+            className="side-harness-card"
+            onClick={() => setView('harnesses')}
           >
-            Knowledge
+            <div className="shc-top">
+              <span className="status-dot on" /> <span>Harnesses</span>
+            </div>
+            <div className="shc-count">
+              {connectedCount} harnesses available
+            </div>
+            <div className="shc-sub">Local bridge · native protocols</div>
           </button>
-          <div className="mt-6 border-t border-[#eeeeF1] pt-5 text-xs leading-5 text-[#888893]">
-            Providers stay installed and authenticated by you. This bridge only
-            manages the local session boundary.
+          <div className="side-user">
+            <div className="avatar">Y</div>
+            <div>
+              <div className="su-name">You</div>
+              <div className="su-sub">Local workspace</div>
+            </div>
           </div>
         </aside>
 
-        <main className="min-h-[680px] rounded-2xl border border-[#e7e7eb] bg-white shadow-sm">
-          <header className="flex items-center justify-between border-b border-[#eeeeF1] px-6 py-4">
-            <div>
-              <div className="text-lg font-semibold">
-                {workspace === 'chat' ? 'Harness chat' : 'Markdown Memory'}
-              </div>
-              <div className="text-xs text-[#8b8b95]">
-                {workspace === 'chat'
-                  ? 'External runtimes · local bridge · native permissions'
-                  : 'Bridge-owned file · revision checked · editable Markdown'}
-              </div>
-            </div>
-            <div className="flex items-center gap-2 text-xs text-[#777782]">
-              <span
-                className={`h-2 w-2 rounded-full ${capability ? 'bg-emerald-500' : 'bg-[#c8c8ce]'}`}
-              />
-              {capability ? 'Bridge connected' : 'Bridge disconnected'}
-            </div>
-          </header>
-
-          <section className="grid gap-4 border-b border-[#eeeeF1] bg-[#fbfbfc] p-5 md:grid-cols-[1fr_auto]">
-            <label className="text-xs font-medium text-[#686873]">
-              One-time bridge token
-              <input
-                className="mt-2 w-full rounded-lg border border-[#dedee5] px-3 py-2 text-sm outline-none focus:border-[#7770d4]"
-                type="password"
-                value={bootstrapToken}
-                onChange={(event) => setBootstrapToken(event.target.value)}
-                placeholder="RAGFLOW_BRIDGE_BOOTSTRAP_TOKEN"
-              />
-            </label>
-            <button
-              className="self-end rounded-lg bg-[#292934] px-4 py-2 text-sm font-medium text-white disabled:opacity-40"
-              disabled={busy || !bootstrapToken}
-              onClick={connect}
-            >
-              Connect bridge
-            </button>
-          </section>
-
-          {workspace === 'chat' ? (
-            <>
-              <section className="border-b border-[#eeeeF1] p-5">
-                <div className="mb-3 text-xs font-medium uppercase tracking-wider text-[#9696a0]">
-                  Harness
-                </div>
-                <div className="grid gap-3 md:grid-cols-[1fr_auto]">
-                  <select
-                    className="rounded-lg border border-[#dedee5] px-3 py-2.5 text-sm"
-                    value={selectedProvider}
-                    onChange={(event) =>
-                      setSelectedProvider(
-                        event.target.value as Provider['provider'],
-                      )
-                    }
-                  >
-                    {providers.length === 0 && (
-                      <option value="codex">Codex app-server</option>
-                    )}
-                    {providers.map((provider) => (
-                      <option
-                        key={provider.provider}
-                        value={provider.provider}
-                        disabled={!provider.configured}
+        <main className="main">
+          {view === 'home' && (
+            <section className="screen active">
+              <div className="application-shell">
+                <aside className="convo-list">
+                  <div className="convo-head">
+                    <span>Harness chats</span>
+                    <button
+                      className="btn ghost sm"
+                      onClick={() => setEvents([])}
+                    >
+                      + New
+                    </button>
+                  </div>
+                  <div className="convo-scroll">
+                    <button className="convo-item active">
+                      <span className="harness-logo sm tone-blue">
+                        {providerInitials[selectedProvider]}
+                      </span>
+                      <span className="convo-body">
+                        <span className="convo-title">New harness session</span>
+                        <span className="convo-snippet">
+                          {providerLabels[selectedProvider]}
+                        </span>
+                        <span className="convo-meta">
+                          <span className="dot on" />{' '}
+                          {sessionId ? 'Active' : 'Ready to start'}
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+                </aside>
+                <div className="chat-pane">
+                  <div className="chat-head">
+                    <div className="chat-head-left">
+                      <div className="harness-logo sm tone-blue">
+                        {providerInitials[selectedProvider]}
+                      </div>
+                      <div>
+                        <div className="chat-title">
+                          {providerLabels[selectedProvider]}
+                        </div>
+                        <div className="chat-meta">
+                          {providerProtocols[selectedProvider]} · local bridge
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      className="memory-chip"
+                      onClick={() => {
+                        setView('memory');
+                        void loadMemory();
+                      }}
+                    >
+                      <span className="dot on" /> Memory · Markdown vault
+                    </button>
+                  </div>
+                  <div className="chat-scroll">
+                    <div className="chat-thread">
+                      {!events.length && (
+                        <div className="placeholder-card">
+                          <div className="eyebrow">Home / Chat</div>
+                          <h2>Start a harness conversation</h2>
+                          <p>
+                            Choose an installed harness, start a native session
+                            and keep the provider runtime and permissions under
+                            your control.
+                          </p>
+                          <button
+                            className="btn primary"
+                            onClick={() => setView('harnesses')}
+                          >
+                            Choose Harness
+                          </button>
+                        </div>
+                      )}
+                      {events.map((event) =>
+                        event.type === 'assistant_delta' ? (
+                          <div className="msg" key={event.id}>
+                            <div className="msg-avatar tone-blue">
+                              {providerInitials[selectedProvider]}
+                            </div>
+                            <div className="msg-content">
+                              <p>{eventText(event)}</p>
+                            </div>
+                          </div>
+                        ) : event.type === 'user_message' ? (
+                          <div className="msg msg-user" key={event.id}>
+                            <div className="bubble-user">
+                              {eventText(event)}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="tool-card" key={event.id}>
+                            <div className="tool-head">
+                              <span className="tool-name">{event.type}</span>
+                              <span className="tool-arg">
+                                {eventText(event)}
+                              </span>
+                            </div>
+                          </div>
+                        ),
+                      )}
+                    </div>
+                  </div>
+                  <div className="composer-wrap">
+                    <div className="composer">
+                      <textarea
+                        rows={2}
+                        value={message}
+                        onChange={(event) => setMessage(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter' && !event.shiftKey) {
+                            event.preventDefault();
+                            void sendMessage();
+                          }
+                        }}
+                        placeholder={`Message ${providerLabels[selectedProvider]}…`}
+                        disabled={!sessionId}
+                      />
+                      <div className="composer-foot">
+                        <div className="composer-left">
+                          <button
+                            className="memory-attach"
+                            onClick={() => {
+                              setView('memory');
+                              void loadMemory();
+                            }}
+                          >
+                            <span className="dot on" /> Memory.md
+                          </button>
+                          <span className="composer-hint">
+                            Native protocol events · approvals remain with the
+                            harness
+                          </span>
+                        </div>
+                        <div>
+                          <button
+                            className="btn ghost sm"
+                            disabled={!sessionId}
+                            onClick={() => void cancel()}
+                          >
+                            Cancel
+                          </button>{' '}
+                          <button
+                            className="btn primary sm"
+                            disabled={!sessionId || busy || !message.trim()}
+                            onClick={() => void sendMessage()}
+                          >
+                            Send
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                    {error && (
+                      <div
+                        className="info-note"
+                        style={{ margin: '8px auto 0', maxWidth: 720 }}
                       >
-                        {providerLabels[provider.provider]}
-                        {provider.configured ? '' : ' · unavailable'}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    className="rounded-lg border border-[#d9d9e1] px-4 py-2.5 text-sm font-medium disabled:opacity-40"
-                    disabled={!capability || busy}
-                    onClick={startSession}
-                  >
-                    New session
-                  </button>
-                </div>
-              </section>
-
-              <section className="min-h-[350px] space-y-3 p-6">
-                {events.length === 0 && (
-                  <div className="flex min-h-[300px] items-center justify-center text-sm text-[#a0a0aa]">
-                    Connect a bridge and start a native harness session.
+                        {error}
+                      </div>
+                    )}
                   </div>
-                )}
-                {events.map((event) => (
-                  <div
-                    key={event.id}
-                    className={`rounded-xl px-4 py-3 text-sm ${event.type === 'assistant_delta' ? 'bg-[#f0efff]' : 'bg-[#f7f7f8]'}`}
-                  >
-                    <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-[#8b8b95]">
-                      {event.type}
+                </div>
+                <aside className="context-panel">
+                  <div className="info-section">
+                    <div className="card-kicker">Session</div>
+                    <div className="server-row">
+                      <span>Status</span>
+                      <b>
+                        <span
+                          className={`status-dot ${sessionId ? 'on' : 'off'}`}
+                        />{' '}
+                        {sessionId ? 'Running' : 'Idle'}
+                      </b>
                     </div>
-                    <div className="whitespace-pre-wrap text-[#44444e]">
-                      {eventText(event)}
+                    <div className="server-row">
+                      <span>Provider</span>
+                      <b>{providerLabels[selectedProvider]}</b>
+                    </div>
+                    <div className="server-row">
+                      <span>Events</span>
+                      <b>{events.length}</b>
                     </div>
                   </div>
-                ))}
-              </section>
+                  <div className="info-section">
+                    <div className="card-kicker">Bridge</div>
+                    <p className="view-sub">
+                      The local bridge launches the user-installed runtime and
+                      keeps credentials outside RAGFlow.
+                    </p>
+                  </div>
+                </aside>
+              </div>
+            </section>
+          )}
 
-              <section className="border-t border-[#eeeeF1] p-5">
-                <div className="flex gap-3">
-                  <input
-                    className="min-w-0 flex-1 rounded-lg border border-[#dedee5] px-3 py-2.5 text-sm outline-none focus:border-[#7770d4]"
-                    value={message}
-                    onChange={(event) => setMessage(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' && !event.shiftKey) {
-                        event.preventDefault();
-                        void sendMessage();
-                      }
-                    }}
-                    placeholder="Message the selected harness…"
-                    disabled={!sessionId}
-                  />
-                  <button
-                    className="rounded-lg bg-[#5c51b8] px-4 py-2.5 text-sm font-medium text-white disabled:opacity-40"
-                    disabled={!sessionId || busy || !message.trim()}
-                    onClick={sendMessage}
-                  >
-                    Send
-                  </button>
-                  <button
-                    className="rounded-lg border border-[#d9d9e1] px-4 py-2.5 text-sm disabled:opacity-40"
-                    disabled={!sessionId}
-                    onClick={() => void cancel()}
-                  >
-                    Cancel
-                  </button>
-                </div>
-                {error && (
-                  <div className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
-                    {error}
-                  </div>
-                )}
-              </section>
-            </>
-          ) : (
-            <section className="p-6">
-              <div className="mb-3 flex items-center justify-between">
-                <div>
-                  <div className="text-sm font-semibold text-[#44444e]">
-                    {memory.path}
-                  </div>
-                  <div className="text-xs text-[#9696a0]">
-                    Manual edits are saved with an optimistic revision check.
+          {view === 'harnesses' && (
+            <section className="screen active">
+              <div className="screen-body share-scroll">
+                <div className="share-head">
+                  <div className="share-head-left">
+                    <div className="eyebrow">Integrations / Harnesses</div>
+                    <h1 className="view-title">Harnesses</h1>
+                    <p className="view-sub">
+                      Connect installed AI harnesses through supported local
+                      machine interfaces. Authentication, permissions and
+                      configuration remain owned by each harness.
+                    </p>
                   </div>
                 </div>
-                <div className="flex gap-2">
-                  <button
-                    className="rounded-lg border border-[#d9d9e1] px-3 py-2 text-sm disabled:opacity-40"
-                    disabled={!capability || memorySaving}
-                    onClick={() => void loadMemory()}
-                  >
-                    Reload
-                  </button>
-                  <button
-                    className="rounded-lg bg-[#5c51b8] px-3 py-2 text-sm font-medium text-white disabled:opacity-40"
-                    disabled={!capability || memorySaving || !memory.revision}
-                    onClick={() => void saveMemory()}
-                  >
-                    {memorySaving ? 'Saving…' : 'Save Markdown'}
-                  </button>
+                <div className="share-grid">
+                  <div className="share-main">
+                    <div className="card endpoint-card">
+                      <div className="card-kicker">Local bridge connection</div>
+                      <div className="endpoint-row">
+                        <code>{bridgeUrl}</code>
+                        <span className="tag-green">
+                          {capability ? 'Connected' : 'Offline'}
+                        </span>
+                      </div>
+                      <div className="endpoint-meta">
+                        <span>
+                          <span
+                            className={`status-dot ${capability ? 'on' : 'off'}`}
+                          />{' '}
+                          {capability
+                            ? 'Bridge capability active'
+                            : 'Enter the bootstrap token to connect'}
+                        </span>
+                        <span>Transport: local HTTP + SSE</span>
+                      </div>
+                      <div className="memory-config-foot">
+                        <input
+                          className="input"
+                          type="password"
+                          value={bootstrapToken}
+                          onChange={(event) =>
+                            setBootstrapToken(event.target.value)
+                          }
+                          placeholder="Bridge bootstrap token"
+                        />
+                        <button
+                          className="btn primary"
+                          disabled={busy || !bootstrapToken}
+                          onClick={connect}
+                        >
+                          Connect
+                        </button>
+                      </div>
+                    </div>
+                    <div className="section-row">
+                      <h3 className="section-title">Installed harnesses</h3>
+                      <span className="section-sub">
+                        {capability
+                          ? 'Discovered from the bridge process'
+                          : 'Connect the bridge to discover executables'}
+                      </span>
+                    </div>
+                    <div className="harness-grid">
+                      {displayedProviders.map((provider) => {
+                        const available = capability
+                          ? provider.configured
+                          : false;
+                        return (
+                          <article
+                            className={`harness-card ${available ? '' : 'off'}`}
+                            key={provider.provider}
+                          >
+                            <div className="harness-main">
+                              <div className="harness-logo tone-blue">
+                                {providerInitials[provider.provider]}
+                              </div>
+                              <div className="harness-info">
+                                <div className="harness-name">
+                                  {providerLabels[provider.provider]}{' '}
+                                  <span
+                                    className={`status-dot ${available ? 'on' : 'off'}`}
+                                  />
+                                </div>
+                                <div className="harness-meta">
+                                  {providerProtocols[provider.provider]}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="harness-foot">
+                              <span className="harness-off-note">
+                                {!capability
+                                  ? 'Bridge offline'
+                                  : available
+                                    ? 'Executable available'
+                                    : 'Executable unavailable'}
+                              </span>
+                              <button
+                                className="btn ghost sm"
+                                disabled={!available}
+                                onClick={() =>
+                                  void startSession(provider.provider)
+                                }
+                              >
+                                Open chat
+                              </button>
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                    <div className="card scope-card">
+                      <div className="card-head">
+                        <div>
+                          <div className="card-kicker">
+                            Demo capability surface
+                          </div>
+                          <div className="card-title">
+                            Managed chat through native protocols
+                          </div>
+                        </div>
+                        <span className="tag-green">Local</span>
+                      </div>
+                      <div className="scope-chips">
+                        <span className="scope-chip on">Discovery</span>
+                        <span className="scope-chip on">Sessions</span>
+                        <span className="scope-chip on">Streaming</span>
+                        <span className="scope-chip on">Cancellation</span>
+                        <span className="scope-chip">Resume</span>
+                        <span className="scope-chip">MCP</span>
+                      </div>
+                      <div className="scope-toggles">
+                        <div className="switch-row">
+                          <div>
+                            <div className="switch-title">
+                              Provider authentication
+                            </div>
+                            <div className="switch-desc">
+                              Native sign-in remains outside RAGFlow.
+                            </div>
+                          </div>
+                          <span className="tag-green">Native</span>
+                        </div>
+                        <div className="switch-row">
+                          <div>
+                            <div className="switch-title">
+                              Permission handling
+                            </div>
+                            <div className="switch-desc">
+                              Approval requests are surfaced from the provider
+                              protocol.
+                            </div>
+                          </div>
+                          <span className="tag-green">Native</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <aside className="share-side">
+                    <div className="card">
+                      <div className="card-kicker">How it works</div>
+                      <div className="steps">
+                        <div className="step">
+                          <span className="step-n">1</span>
+                          <div>
+                            <b>Discover</b>
+                            <p>
+                              The bridge checks explicitly configured installed
+                              executables.
+                            </p>
+                          </div>
+                        </div>
+                        <div className="step">
+                          <span className="step-n">2</span>
+                          <div>
+                            <b>Launch</b>
+                            <p>
+                              RAGFlow starts the selected harness with fixed
+                              protocol arguments.
+                            </p>
+                          </div>
+                        </div>
+                        <div className="step">
+                          <span className="step-n">3</span>
+                          <div>
+                            <b>Stream</b>
+                            <p>
+                              Structured messages and progress appear in the
+                              Chat workspace.
+                            </p>
+                          </div>
+                        </div>
+                        <div className="step">
+                          <span className="step-n">4</span>
+                          <div>
+                            <b>Respect ownership</b>
+                            <p>
+                              Credentials and native permission decisions stay
+                              with the harness.
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="card">
+                      <div className="card-kicker">Current status</div>
+                      <div className="server-row">
+                        <span>Bridge</span>
+                        <b>{capability ? 'Connected' : 'Offline'}</b>
+                      </div>
+                      <div className="server-row">
+                        <span>Available</span>
+                        <b>
+                          {connectedCount} / {providers.length || 3}
+                        </b>
+                      </div>
+                      <div className="server-row">
+                        <span>Memory</span>
+                        <b>Markdown demo</b>
+                      </div>
+                    </div>
+                  </aside>
                 </div>
               </div>
-              <textarea
-                className="min-h-[520px] w-full resize-y rounded-xl border border-[#dedee5] bg-[#fbfbfc] p-4 font-mono text-sm leading-6 outline-none focus:border-[#7770d4]"
-                value={memory.content}
-                onChange={(event) =>
-                  setMemory((current) => ({
-                    ...current,
-                    content: event.target.value,
-                  }))
-                }
-                placeholder="# Memory\n\nWrite a durable note for the next harness turn."
-                disabled={!capability}
-              />
+            </section>
+          )}
+
+          {view === 'memory' && (
+            <section className="screen active">
+              <div className="memory-head">
+                <div className="memory-titlebar">
+                  <button
+                    className="crumb-back"
+                    onClick={() => setView('home')}
+                  >
+                    ← Chat
+                  </button>
+                  <div className="memory-title-wrap">
+                    <div className="memory-title-row">
+                      <h2 className="memory-title">Memory Wiki</h2>
+                      <span className="pill builtin-pill">Markdown demo</span>
+                    </div>
+                    <div className="memory-sub">
+                      A local Markdown document shared by the demo workspace.
+                    </div>
+                  </div>
+                  <div className="memory-actions">
+                    <button
+                      className="btn ghost"
+                      disabled={!capability || memorySaving}
+                      onClick={() => void loadMemory()}
+                    >
+                      Reload
+                    </button>
+                    <button
+                      className="btn primary"
+                      disabled={!capability || memorySaving || !memory.revision}
+                      onClick={() => void saveMemory()}
+                    >
+                      {memorySaving ? 'Saving…' : 'Save to file'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div className="memory-panel">
+                <div className="wiki-workspace">
+                  <aside className="page-tree">
+                    <div className="tree-scroll">
+                      <button className="tree-item active">
+                        <Layers3 />
+                        <span className="tree-label">MEMORY.md</span>
+                      </button>
+                    </div>
+                    <div className="vault-card">
+                      <div className="vault-head">Markdown vault</div>
+                      <code className="vault-path">
+                        bridge-owned / memory / MEMORY.md
+                      </code>
+                      <div className="vault-sub">
+                        Revision checked · source file
+                      </div>
+                    </div>
+                  </aside>
+                  <section className="editor-pane">
+                    <div className="editor-top">
+                      <div className="editor-crumbs">
+                        <span>memory</span>
+                        <span className="slash">/</span>
+                        <span className="cur">MEMORY.md</span>
+                      </div>
+                      <span className="save-state saved">Revision checked</span>
+                    </div>
+                    <div className="editor-scroll">
+                      <div className="editor-inner">
+                        <textarea
+                          className="source-editor"
+                          value={memory.content}
+                          onChange={(event) =>
+                            setMemory((current) => ({
+                              ...current,
+                              content: event.target.value,
+                            }))
+                          }
+                          placeholder="# Memory\n\nWrite a durable note for the next harness turn."
+                          disabled={!capability}
+                        />
+                      </div>
+                    </div>
+                    <div className="editor-foot">
+                      <span>{memory.content.length} characters</span>
+                      <span className="foot-path">bridge-owned MEMORY.md</span>
+                    </div>
+                  </section>
+                  <aside className="page-info">
+                    <div className="card-kicker">Memory status</div>
+                    <div className="server-row">
+                      <span>File</span>
+                      <b>{memory.path}</b>
+                    </div>
+                    <div className="server-row">
+                      <span>Revision</span>
+                      <code>
+                        {memory.revision
+                          ? `${memory.revision.slice(0, 12)}…`
+                          : 'Not loaded'}
+                      </code>
+                    </div>
+                  </aside>
+                </div>
+              </div>
               {error && (
-                <div className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
+                <div className="info-note" style={{ margin: 12 }}>
                   {error}
                 </div>
               )}
+            </section>
+          )}
+
+          {view === 'mcp' && (
+            <section className="screen active">
+              <div className="screen-body share-scroll">
+                <div className="share-head">
+                  <div>
+                    <div className="eyebrow">Integrations / MCP</div>
+                    <h1 className="view-title">MCP</h1>
+                    <p className="view-sub">
+                      MCP exposure is a separate integration surface. The first
+                      demo keeps provider chat and Memory file access
+                      independent.
+                    </p>
+                  </div>
+                </div>
+                <div className="placeholder-card">
+                  <h2>Memory MCP is the next integration slice</h2>
+                  <p>
+                    Harness lifecycle and native chat are currently connected
+                    through the local bridge. Provider-specific MCP
+                    configuration remains unimplemented.
+                  </p>
+                </div>
+              </div>
+            </section>
+          )}
+          {view === 'models' && (
+            <section className="screen active">
+              <div className="screen-body share-scroll">
+                <div className="share-head">
+                  <div>
+                    <div className="eyebrow">Integrations / Models</div>
+                    <h1 className="view-title">Models</h1>
+                    <p className="view-sub">
+                      RAGFlow model configuration remains in the existing
+                      integration page.
+                    </p>
+                  </div>
+                  <button
+                    className="btn primary"
+                    onClick={() =>
+                      navigate(`${Routes.Integrations}${Routes.Model}`)
+                    }
+                  >
+                    Open Models
+                  </button>
+                </div>
+              </div>
             </section>
           )}
         </main>
