@@ -30,6 +30,8 @@ type Provider = {
 
 type BridgeEvent = NativeRequestEvent & {
   id: string;
+  sequence?: number;
+  turnId?: string;
   type: string;
   provider?: string;
   text?: string;
@@ -115,7 +117,9 @@ function appendEvent(events: BridgeEvent[], event: BridgeEvent) {
     const index = event.itemId
       ? events.findIndex(
           (row) =>
-            row.itemId === event.itemId && row.type === 'assistant_message',
+            row.itemId === event.itemId &&
+            row.turnId === event.turnId &&
+            row.type === 'assistant_message',
         )
       : last?.type === 'assistant_message'
         ? events.length - 1
@@ -202,7 +206,10 @@ export default function HarnessDemo() {
   const [events, setEvents] = useState<BridgeEvent[]>([]);
   const [busy, setBusy] = useState(false);
   const chatScroll = useRef<HTMLDivElement>(null);
+  const cursor = useRef(0);
+  const [streamError, setStreamError] = useState('');
   const ready =
+    !streamError &&
     !!sessionId &&
     events.some((row) => row.type === 'ready') &&
     events.at(-1)?.type !== 'terminal';
@@ -303,26 +310,60 @@ export default function HarnessDemo() {
   }, [events, view]);
 
   useEffect(() => {
-    if (!session) return;
+    if (!sessionId || !capability) return;
     const controller = new AbortController();
-    void consumeEvents(session.id, session.capability, controller.signal).catch(
-      (cause) => {
-        if (!controller.signal.aborted) {
-          setError(
-            cause instanceof Error ? cause.message : 'Event stream failed',
-          );
+    const { signal } = controller;
+    let retry: ReturnType<typeof setTimeout>;
+    async function listen() {
+      try {
+        await consumeEvents(sessionId, capability, signal);
+      } catch (cause) {
+        if (signal.aborted) return;
+        if (cause instanceof Error && cause.name === 'SessionClosed') {
+          setStreamError(cause.message);
           setSession(undefined);
+          setTurnActive(false);
+          return;
         }
-      },
-    );
-    return () => controller.abort();
-  }, [session]);
+        setStreamError('Connection lost. Restoring the conversation…');
+        retry = setTimeout(listen, 1500);
+      }
+    }
+    void listen();
+    return () => {
+      controller.abort();
+      clearTimeout(retry);
+    };
+  }, [sessionId, capability, bridge?.checkedAt]);
+
+  async function closeSession() {
+    if (sessionId) {
+      try {
+        await request(`/v1/sessions/${sessionId}`, {
+          method: 'DELETE',
+          headers: authorization,
+        });
+      } catch (cause) {
+        setError(
+          cause instanceof Error ? cause.message : 'Could not end session',
+        );
+        return false;
+      }
+    }
+    setSession(undefined);
+    setTurnActive(false);
+    setStreamError('');
+    cursor.current = 0;
+    return true;
+  }
 
   async function startSession(provider = selectedProvider) {
     setBusy(true);
     setError('');
-    setSession(undefined);
-    setTurnActive(false);
+    if (!(await closeSession())) {
+      setBusy(false);
+      return;
+    }
     setEvents([]);
     setView('home');
     setSelectedProvider(provider);
@@ -341,20 +382,35 @@ export default function HarnessDemo() {
   }
 
   async function consumeEvents(id: string, token: string, signal: AbortSignal) {
-    const response = await fetch(`${bridgeUrl}/v1/sessions/${id}/events`, {
-      signal,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Origin: window.location.origin,
+    const response = await fetch(
+      `${bridgeUrl}/v1/sessions/${id}/events?since=${cursor.current}`,
+      {
+        signal,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Origin: window.location.origin,
+        },
       },
-    });
+    );
+    if ([401, 403, 404, 409].includes(response.status)) {
+      throw Object.assign(
+        new Error(
+          response.status === 409
+            ? 'Event history expired. Open a new chat.'
+            : 'Session unavailable. Reconnect and open a new chat.',
+        ),
+        { name: 'SessionClosed' },
+      );
+    }
     if (!response.ok || !response.body) throw new Error('Event stream failed');
+    if (signal.aborted) return;
+    setStreamError('');
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) throw new Error('Stream ended');
       buffer += decoder.decode(value, { stream: true });
       const records = buffer.split('\n\n');
       buffer = records.pop() || '';
@@ -364,10 +420,13 @@ export default function HarnessDemo() {
           .find((line) => line.startsWith('data: '));
         if (!data || signal.aborted) continue;
         const event = JSON.parse(data.slice(6)) as BridgeEvent;
+        if (!event.sequence || event.sequence <= cursor.current) continue;
+        cursor.current = event.sequence;
         if (event.type === 'turn_started') setTurnActive(true);
         if (event.type === 'turn_completed' || event.type === 'terminal')
           setTurnActive(false);
         setEvents((current) => appendEvent(current, event));
+        if (event.type === 'terminal') return;
       }
     }
   }
@@ -406,10 +465,11 @@ export default function HarnessDemo() {
 
   async function cancel() {
     if (!sessionId) return;
-    await request(`/v1/sessions/${sessionId}/cancel`, {
-      method: 'POST',
-      headers: { ...authorization, Origin: window.location.origin },
-    });
+    try {
+      await respond('cancel', {});
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Cancellation failed');
+    }
   }
 
   async function saveMemory() {
@@ -561,6 +621,14 @@ export default function HarnessDemo() {
                         </div>
                       </div>
                     </div>
+                    {sessionId && (
+                      <button
+                        className="btn ghost sm"
+                        onClick={() => void closeSession()}
+                      >
+                        End chat
+                      </button>
+                    )}
                     <button className="memory-chip" onClick={openMemory}>
                       <span className="dot on" /> Memory · Markdown vault
                     </button>
@@ -703,6 +771,7 @@ export default function HarnessDemo() {
                         </div>
                       </div>
                     </div>
+                    {streamError && <div role="status">{streamError}</div>}
                     {error && eventText(events.at(-1)) !== error && (
                       <div
                         className="info-note"
