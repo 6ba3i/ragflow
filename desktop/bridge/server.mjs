@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -14,6 +14,7 @@ const BRIDGE_PORT = Number.parseInt(process.env.RAGFLOW_BRIDGE_PORT || '43174', 
 const BRIDGE_HOME = path.resolve(
   process.env.RAGFLOW_BRIDGE_HOME || path.join(os.tmpdir(), 'ragflow-desktop-harness'),
 );
+const MEMORY_FILE = path.join(BRIDGE_HOME, 'memory', 'MEMORY.md');
 const BOOTSTRAP_TOKEN = process.env.RAGFLOW_BRIDGE_BOOTSTRAP_TOKEN || '';
 const ALLOWED_HOSTS = new Set(
   (process.env.RAGFLOW_BRIDGE_ALLOWED_HOSTS || `${BRIDGE_HOST}:${BRIDGE_PORT}`)
@@ -165,6 +166,26 @@ async function readBody(req) {
   if (size === 0) return {};
   const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
   return JSON.parse(text);
+}
+
+function memoryRevision(content) {
+  return createHash('sha256').update(content).digest('hex');
+}
+
+async function readMemory() {
+  try {
+    return await readFile(MEMORY_FILE, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return '';
+    throw error;
+  }
+}
+
+async function writeMemory(content) {
+  await mkdir(path.dirname(MEMORY_FILE), { recursive: true, mode: 0o700 });
+  const temporary = `${MEMORY_FILE}.${opaqueId('write')}.tmp`;
+  await writeFile(temporary, content, { encoding: 'utf8', mode: 0o600 });
+  await rename(temporary, MEMORY_FILE);
 }
 
 function publish(session, type, data = {}) {
@@ -394,6 +415,30 @@ async function handle(req, res) {
         configured: Boolean(commands[provider].executable),
       })),
     });
+  }
+  if (req.method === 'GET' && url.pathname === '/v1/memory') {
+    const content = await readMemory();
+    return json(res, 200, { path: 'MEMORY.md', content, revision: memoryRevision(content) });
+  }
+  if (req.method === 'PUT' && url.pathname === '/v1/memory') {
+    try {
+      const body = await readBody(req);
+      if (typeof body.content !== 'string' || typeof body.revision !== 'string') {
+        return json(res, 400, { error: 'memory content and revision are required' });
+      }
+      const current = await readMemory();
+      const currentRevision = memoryRevision(current);
+      if (body.revision !== currentRevision) {
+        return json(res, 409, { error: 'memory revision conflict', revision: currentRevision });
+      }
+      if (Buffer.byteLength(body.content, 'utf8') > LIMITS.bodyBytes) {
+        return json(res, 413, { error: 'memory content too large' });
+      }
+      await writeMemory(body.content);
+      return json(res, 200, { path: 'MEMORY.md', revision: memoryRevision(body.content) });
+    } catch (error) {
+      return json(res, 400, { error: error.message });
+    }
   }
   if (req.method === 'POST' && url.pathname === '/v1/sessions') {
     try {

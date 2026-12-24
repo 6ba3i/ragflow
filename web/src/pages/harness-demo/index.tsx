@@ -18,6 +18,12 @@ type BridgeEvent = {
   capabilities?: Record<string, boolean>;
 };
 
+type MemoryDocument = {
+  path: string;
+  content: string;
+  revision: string;
+};
+
 const providerLabels: Record<Provider['provider'], string> = {
   codex: 'Codex app-server',
   codebuddy: 'CodeBuddy / WorkBuddy ACP',
@@ -45,6 +51,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export default function HarnessDemo() {
   const navigate = useNavigate();
+  const [workspace, setWorkspace] = useState<'chat' | 'memory'>('chat');
   const [bootstrapToken, setBootstrapToken] = useState('');
   const [capability, setCapability] = useState('');
   const [providers, setProviders] = useState<Provider[]>([]);
@@ -54,8 +61,18 @@ export default function HarnessDemo() {
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [memory, setMemory] = useState<MemoryDocument>({ path: 'MEMORY.md', content: '', revision: '' });
+  const [memorySaving, setMemorySaving] = useState(false);
 
   const authorization = useMemo(() => ({ Authorization: `Bearer ${capability}` }), [capability]);
+
+  async function loadMemory(token = capability) {
+    if (!token) return;
+    const result = await request<MemoryDocument>('/v1/memory', {
+      headers: { Authorization: `Bearer ${token}`, Origin: window.location.origin },
+    });
+    setMemory(result);
+  }
 
   async function connect() {
     setBusy(true);
@@ -70,10 +87,28 @@ export default function HarnessDemo() {
       });
       setCapability(result.capability);
       setProviders(available.providers);
+      await loadMemory(result.capability);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Bridge connection failed');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function saveMemory() {
+    setMemorySaving(true);
+    setError('');
+    try {
+      const result = await request<{ path: string; revision: string }>('/v1/memory', {
+        method: 'PUT',
+        headers: { ...authorization, Origin: window.location.origin },
+        body: JSON.stringify({ content: memory.content, revision: memory.revision }),
+      });
+      setMemory((current) => ({ ...current, ...result }));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Memory save failed');
+    } finally {
+      setMemorySaving(false);
     }
   }
 
@@ -157,8 +192,8 @@ export default function HarnessDemo() {
             </div>
           </div>
           <div className="mb-3 text-xs font-semibold uppercase tracking-wider text-[#a0a0aa]">Workspace</div>
-          <button className="w-full rounded-xl bg-[#f0efff] px-3 py-2.5 text-left text-sm font-medium text-[#5c51b8]" onClick={() => navigate(Routes.HarnessDemo)}>Chat with harnesses</button>
-          <button className="mt-2 w-full px-3 py-2.5 text-left text-sm text-[#6d6d77] hover:text-[#5c51b8]" onClick={() => navigate(Routes.Memories)}>Memory</button>
+          <button className={`w-full rounded-xl px-3 py-2.5 text-left text-sm font-medium ${workspace === 'chat' ? 'bg-[#f0efff] text-[#5c51b8]' : 'text-[#6d6d77] hover:text-[#5c51b8]'}`} onClick={() => setWorkspace('chat')}>Chat with harnesses</button>
+          <button className={`mt-2 w-full rounded-xl px-3 py-2.5 text-left text-sm font-medium ${workspace === 'memory' ? 'bg-[#f0efff] text-[#5c51b8]' : 'text-[#6d6d77] hover:text-[#5c51b8]'}`} onClick={() => { setWorkspace('memory'); void loadMemory(); }}>Memory</button>
           <button className="w-full px-3 py-2.5 text-left text-sm text-[#6d6d77] hover:text-[#5c51b8]" onClick={() => navigate(Routes.Datasets)}>Knowledge</button>
           <div className="mt-6 border-t border-[#eeeeF1] pt-5 text-xs leading-5 text-[#888893]">
             Providers stay installed and authenticated by you. This bridge only manages the local session boundary.
@@ -168,8 +203,8 @@ export default function HarnessDemo() {
         <main className="min-h-[680px] rounded-2xl border border-[#e7e7eb] bg-white shadow-sm">
           <header className="flex items-center justify-between border-b border-[#eeeeF1] px-6 py-4">
             <div>
-              <div className="text-lg font-semibold">Harness chat</div>
-              <div className="text-xs text-[#8b8b95]">External runtimes · local bridge · native permissions</div>
+              <div className="text-lg font-semibold">{workspace === 'chat' ? 'Harness chat' : 'Markdown Memory'}</div>
+              <div className="text-xs text-[#8b8b95]">{workspace === 'chat' ? 'External runtimes · local bridge · native permissions' : 'Bridge-owned file · revision checked · editable Markdown'}</div>
             </div>
             <div className="flex items-center gap-2 text-xs text-[#777782]">
               <span className={`h-2 w-2 rounded-full ${capability ? 'bg-emerald-500' : 'bg-[#c8c8ce]'}`} />
@@ -193,6 +228,8 @@ export default function HarnessDemo() {
             </button>
           </section>
 
+          {workspace === 'chat' ? (
+            <>
           <section className="border-b border-[#eeeeF1] p-5">
             <div className="mb-3 text-xs font-medium uppercase tracking-wider text-[#9696a0]">Harness</div>
             <div className="grid gap-3 md:grid-cols-[1fr_auto]">
@@ -222,6 +259,29 @@ export default function HarnessDemo() {
             </div>
             {error && <div className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div>}
           </section>
+            </>
+          ) : (
+            <section className="p-6">
+              <div className="mb-3 flex items-center justify-between">
+                <div>
+                  <div className="text-sm font-semibold text-[#44444e]">{memory.path}</div>
+                  <div className="text-xs text-[#9696a0]">Manual edits are saved with an optimistic revision check.</div>
+                </div>
+                <div className="flex gap-2">
+                  <button className="rounded-lg border border-[#d9d9e1] px-3 py-2 text-sm disabled:opacity-40" disabled={!capability || memorySaving} onClick={() => void loadMemory()}>Reload</button>
+                  <button className="rounded-lg bg-[#5c51b8] px-3 py-2 text-sm font-medium text-white disabled:opacity-40" disabled={!capability || memorySaving || !memory.revision} onClick={() => void saveMemory()}>{memorySaving ? 'Saving…' : 'Save Markdown'}</button>
+                </div>
+              </div>
+              <textarea
+                className="min-h-[520px] w-full resize-y rounded-xl border border-[#dedee5] bg-[#fbfbfc] p-4 font-mono text-sm leading-6 outline-none focus:border-[#7770d4]"
+                value={memory.content}
+                onChange={(event) => setMemory((current) => ({ ...current, content: event.target.value }))}
+                placeholder="# Memory\n\nWrite a durable note for the next harness turn."
+                disabled={!capability}
+              />
+              {error && <div className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div>}
+            </section>
+          )}
         </main>
       </div>
     </div>
