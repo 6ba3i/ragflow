@@ -963,7 +963,7 @@ export default function HarnessDemo() {
                               <SelectWithSearch
                                 key={selecting ? 'changing' : sessionId}
                                 triggerId="harness-model"
-                                triggerClassName="h-8 w-[min(190px,48vw)] text-xs"
+                                triggerClassName="h-8 w-[min(190px,48vw)] !bg-bg-component text-xs text-text-primary disabled:opacity-100 [&>span]:text-text-primary [&_svg]:text-text-secondary"
                                 options={
                                   sessionId ? (models?.choices ?? []) : []
                                 }
