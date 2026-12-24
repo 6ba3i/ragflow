@@ -1324,9 +1324,6 @@
   .harness-demo .side-user {
     justify-content: center;
   }
-  .harness-demo .page-tree {
-    display: none;
-  }
   .harness-demo .convo-list {
     width: 190px;
     flex-basis: 190px;
