@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 const approvalMethods = new Set([
   'item/commandExecution/requestApproval',
   'item/fileChange/requestApproval',
@@ -73,7 +74,7 @@ export function createCodexAdapter(session, sendLine, publish) {
   }
 
   function approval(method, id, params) {
-    const requestId = `${session.id}:approval:${id}`;
+    const requestId = randomUUID();
     const permissions = method === 'item/permissions/requestApproval';
     const choices = permissions ? ['accept', 'decline'] : ['accept', 'decline', 'cancel'];
     const availableDecisions = choices.filter(choice =>
@@ -103,7 +104,7 @@ export function createCodexAdapter(session, sendLine, publish) {
   }
 
   function userInput(id, params) {
-    const requestId = `${session.id}:input:${id}`;
+    const requestId = randomUUID();
     if (params.questions.some(question => question.isSecret)) {
       respond(id, { answers: {} });
       publish(session, 'error', { error: 'Secret input requires the native harness.' });

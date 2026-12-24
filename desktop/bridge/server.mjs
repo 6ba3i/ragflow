@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { access, mkdir, rm, stat } from 'node:fs/promises';
+import { access, mkdir, rm, stat, rmdir } from 'node:fs/promises';
 import { createMemoryStore } from './memory.mjs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,13 +19,13 @@ const BRIDGE_HOME = path.resolve(
 const memory = createMemoryStore(BRIDGE_HOME);
 const listenAll = BRIDGE_HOST === '0.0.0.0';
 const ALLOWED_HOSTS = new Set(
-  (process.env.RAGFLOW_BRIDGE_ALLOWED_HOSTS || `${BRIDGE_HOST}:${BRIDGE_PORT}`)
+  (process.env.RAGFLOW_BRIDGE_ALLOWED_HOSTS || (BRIDGE_HOST === '127.0.0.1' ? `localhost:${BRIDGE_PORT},127.0.0.1:${BRIDGE_PORT}` : `${BRIDGE_HOST}:${BRIDGE_PORT}`))
     .split(',')
     .map((value) => value.trim())
     .filter(Boolean),
 );
 const ALLOWED_ORIGINS = new Set(
-  (process.env.RAGFLOW_BRIDGE_ALLOWED_ORIGINS || 'http://127.0.0.1:15173')
+  (process.env.RAGFLOW_BRIDGE_ALLOWED_ORIGINS || 'http://127.0.0.1:15173,http://localhost:15173')
     .split(',')
     .map((value) => value.trim())
     .filter(Boolean),
@@ -207,6 +207,8 @@ async function readBody(req) {
 }
 
 function publish(session, type, data = {}) {
+  if (session.finished && type !== 'terminal') return;
+  if (session.stopping && !['terminal', 'error'].includes(type)) return;
   if (type === 'ready') {
     clearTimeout(session.startTimer);
     session.state = 'ready';
@@ -227,6 +229,11 @@ function publish(session, type, data = {}) {
   }
   if (type === 'approval_request' || type === 'user_input_request') {
     const pending = session.pendingApprovals.get(data.requestId);
+    if (session.cancelTimer) {
+      session.pendingApprovals.delete(data.requestId);
+      pending.deny();
+      return;
+    }
     pending.timer = setTimeout(() => {
       if (session.pendingApprovals.get(data.requestId) !== pending) return;
       session.pendingApprovals.delete(data.requestId);
@@ -236,7 +243,6 @@ function publish(session, type, data = {}) {
     pending.timer.unref();
   }
   if (type === 'protocol_event' || type === 'native_thread_started') return;
-  if (session.finished && type !== 'terminal') return;
   const event = {
     id: `${session.id}:${session.sequence + 1}`,
     sequence: session.sequence + 1,
@@ -265,7 +271,7 @@ function publish(session, type, data = {}) {
 }
 
 function terminateProcess(session, signal) {
-  if (!session.child || session.child.exitCode !== null || session.child.signalCode) return;
+  if (!session.child || session.finished) return;
   try {
     if (process.platform !== 'win32' && session.child.pid) {
       process.kill(-session.child.pid, signal);
@@ -288,7 +294,12 @@ function finishSession(session, reason, code = null, signal = null) {
   clearTimeout(session.startTimer);
   clearTimeout(session.orphanTimer);
   session.adapter.close();
-  rm(session.root, { recursive: true, force: true }).catch(() => process.stderr.write('Could not clean run directory\n'));
+  // Retain output files the harness created in the working directory.
+  rm(path.join(session.root, 'tmp'), { recursive: true, force: true })
+    .then(() => rmdir(session.root))
+    .catch(error => {
+      if (!['ENOTEMPTY', 'ENOENT'].includes(error.code)) process.stderr.write('Could not clean run directory\n');
+    });
   setTimeout(() => sessions.delete(session.id), 60_000).unref();
   session.state = reason === 'completed' ? 'completed' : 'failed';
   publish(session, 'terminal', { reason, code, signal });
@@ -301,8 +312,7 @@ function failSession(session, reason) {
   session.failing = true;
   session.state = 'failed';
   publish(session, 'error', { error: reason });
-  terminateProcess(session, 'SIGTERM');
-  setTimeout(() => terminateProcess(session, 'SIGKILL'), LIMITS.shutdownMs).unref();
+  stopSession(session);
 }
 
 function attachProcess(session) {
@@ -310,7 +320,7 @@ function attachProcess(session) {
   let stdoutBuffer = Buffer.alloc(0);
   child.stdin.on('error', () => failSession(session, 'provider input closed'));
   child.stdout.on('data', (chunk) => {
-    if (session.finished || session.failing) return;
+    if (session.finished || session.failing || session.stopping) return;
     stdoutBuffer = Buffer.concat([stdoutBuffer, chunk]);
     while (true) {
       const newline = stdoutBuffer.indexOf(0x0a);
@@ -430,7 +440,7 @@ async function createSession(provider, owner) {
   }, LIMITS.startMs);
   session.startTimer.unref();
   session.child.once('spawn', () => {
-    if (session.finished || session.failing) return;
+    if (session.finished || session.failing || session.stopping) return;
     try { session.adapter.onSpawn(); }
     catch { failSession(session, 'provider initialization failed'); }
   });
@@ -441,7 +451,7 @@ async function createSession(provider, owner) {
 }
 
 function sendLine(session, payload) {
-  if (!session.child || session.finished || !session.child.stdin.writable) {
+  if (!session.child || session.finished || session.stopping || !session.child.stdin.writable) {
     throw new Error('session is not writable');
   }
   const line = `${JSON.stringify(payload)}\n`;
@@ -450,10 +460,10 @@ function sendLine(session, payload) {
 }
 
 function cancelSession(session) {
-  if (session.finished || !session.turn || session.cancelTimer) return;
+  if (session.finished || session.stopping || !session.turn || session.cancelTimer) return;
   const turn = session.turn;
   publish(session, 'cancel_requested');
-  session.adapter.cancel();
+  try { session.adapter.cancel(); } catch { return failSession(session, "Cancellation failed"); }
   session.cancelTimer = setTimeout(() => {
     if (!session.finished && session.turn === turn) failSession(session, 'cancellation deadline exceeded');
   }, LIMITS.cancelMs);
@@ -466,7 +476,13 @@ function stopSession(session) {
   session.ready = false;
   clearTimeout(session.orphanTimer);
   terminateProcess(session, 'SIGTERM');
-  setTimeout(() => terminateProcess(session, 'SIGKILL'), LIMITS.shutdownMs).unref();
+  setTimeout(() => {
+    if (session.finished) return;
+    terminateProcess(session, 'SIGKILL');
+    session.child.stdout.destroy();
+    session.child.stderr.destroy();
+    finishSession(session, 'stopped');
+  }, LIMITS.shutdownMs).unref();
 }
 
 async function handle(req, res) {
@@ -597,7 +613,7 @@ async function handle(req, res) {
   if (req.method === 'POST' && parts[3] === 'input') {
     try {
       const body = await readBody(req);
-      if (!session.ready || session.finished || session.failing || session.turn) {
+      if (!session.ready || session.finished || session.failing || session.stopping || session.turn) {
         return json(res, 409, { error: 'Session is not idle and ready' });
       }
       if (typeof body.message !== 'string' || !body.message.trim()) throw new Error('Message required');
@@ -624,7 +640,7 @@ async function handle(req, res) {
       const pending = session.pendingApprovals.get(body.requestId);
       const kind = parts[3] === 'approval' ? 'approval' : 'user_input';
       if (!pending || pending.kind !== kind || pending.generation !== session.generation ||
-          session.finished || session.failing) {
+          session.finished || session.failing || session.stopping || session.cancelTimer) {
         return json(res, 409, { error: 'Request expired or already answered' });
       }
       if (kind === 'user_input' && (!body.answers || typeof body.answers !== 'object' || Array.isArray(body.answers))) {

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 function safeError(message) {
   return {
     message: typeof message === 'string' ? message.slice(0, 500) : 'ACP provider error',
@@ -28,7 +29,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
   }
 
   function permissionRequest(id, params) {
-    const requestId = `${session.id}:permission:${id}`;
+    const requestId = randomUUID();
     const options = (params.options || []).filter(({ kind, optionId }) =>
       ['allow_once', 'reject_once'].includes(kind) && typeof optionId === 'string');
     session.pendingApprovals.set(requestId, {
@@ -88,7 +89,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       const kind = update.sessionUpdate;
       if (kind === 'agent_message_chunk') {
         const content = update.content || {};
-        if (content.type === 'text') publish(session, 'assistant_delta', { text: content.text || '' });
+        if (content.type === 'text') publish(session, 'assistant_delta', { text: content.text || '', turnId: active });
       } else if (kind === 'tool_call') {
         publish(session, 'tool_started', { itemId: update.toolCallId, turnId: active, tool: update.title || update.kind || 'tool', status: update.status || 'running' });
       } else if (kind === 'tool_call_update') {

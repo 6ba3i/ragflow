@@ -66,7 +66,8 @@ const server = await preview({
             fail(response, 400, "Invalid request URL.");
             return;
           }
-          if (!/^\/(api|v1)(\/|$)/.test(pathname)) {
+          const apiPath = /^\/(api|v1)(\/|$)/;
+          if (!apiPath.test(pathname) && !apiPath.test(request.url.split("?")[0])) {
             next();
             return;
           }
