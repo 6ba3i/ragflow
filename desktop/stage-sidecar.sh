@@ -2,8 +2,7 @@
 #
 # Stages the desktop engine where the shell's bundle config expects it.
 #
-# The shell is only a window and a supervisor; every product feature lives in
-# the Go binary. `bundle.resources` names it as src-tauri/binaries/ragflow-desktop
+# `bundle.resources` names it as src-tauri/binaries/ragflow-desktop
 # because Tauri resolves that path from the config file, so the binary has to sit
 # inside the tree before the bundle step. It is a build product: it is ignored by
 # git and rewritten on every build.
@@ -51,6 +50,13 @@ else
   # build wrote, but the bundle step is the one that has to be able to exec it.
   chmod 0755 "$dest" 2>/dev/null || true
   echo "stage-sidecar: $(du -h "$dest" | cut -f1) -> ${dest#"$here"/}"
+fi
+
+if [ "$(uname -s)" = Linux ]; then
+  bridge="$here/src-tauri/binaries/bridge"
+  mkdir -p "$bridge/res"
+  cp "$here"/bridge/{acp,codex,mcp,memory,native,server}.mjs "$bridge/"
+  cp "$here"/../internal/rag/res/{ner,synonym}.json "$bridge/res/"
 fi
 
 # The engine's native dependencies are DLLs on Windows (office_oxide, pdfium,

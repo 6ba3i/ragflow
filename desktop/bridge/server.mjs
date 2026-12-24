@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { once } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { access, lstat, mkdir, rm, stat, rmdir } from 'node:fs/promises';
@@ -840,16 +841,18 @@ const server = http.createServer((req, res) => {
   handle(req, res).catch(() => json(res, 400, { error: 'invalid bridge request' }));
 });
 
-async function shutdown() {
+export async function shutdown() {
   if (stopping) return;
   stopping = true;
+  const closed = new Promise((resolve) => server.close(resolve));
   for (const session of sessions.values()) stopSession(session);
-  await new Promise((resolve) => server.close(resolve));
+  server.closeAllConnections();
+  await closed;
 }
 
 process.once('SIGINT', shutdown);
 process.once('SIGTERM', shutdown);
 await mkdir(BRIDGE_HOME, { recursive: true, mode: 0o700 });
-server.listen(BRIDGE_PORT, BRIDGE_HOST, () => {
-  process.stderr.write(`RAGFlow bridge listening on ${BRIDGE_HOST}:${BRIDGE_PORT}\n`);
-});
+server.listen(BRIDGE_PORT, BRIDGE_HOST);
+await once(server, 'listening');
+process.stderr.write(`RAGFlow bridge listening on ${BRIDGE_HOST}:${BRIDGE_PORT}\n`);
