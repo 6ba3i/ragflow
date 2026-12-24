@@ -59,6 +59,26 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
     });
   }
 
+  async function startSession(capabilities) {
+    const options = { cwd: session.root, mcpServers: session.mcp ? [session.mcp.acp] : [] };
+    const method = capabilities?.sessionCapabilities?.resume
+      ? 'session/resume' : capabilities?.loadSession ? 'session/load' : null;
+    let result;
+    if (method && session.resumeId) {
+      result = await request(method, { ...options, sessionId: session.resumeId }).catch(() => null);
+    }
+    const resumed = Boolean(result && (!result.sessionId || result.sessionId === session.resumeId));
+    if (!resumed) result = await request('session/new', options);
+    sessionId = resumed ? session.resumeId : result.sessionId;
+    if (!sessionId) throw new Error('No session ID');
+    if (result.configOptions || result.models || !session.models) updateModels(result);
+    session.ready = true;
+    publish(session, 'ready', {
+      provider, nativeSessionId: sessionId, resumed,
+      capabilities: { streaming: true, approval: true, cancellation: true, resume: Boolean(method) },
+    });
+  }
+
   function handle(message) {
     if (!message || typeof message !== 'object') return true;
     if (message.id !== undefined && (message.result !== undefined || message.error !== undefined)) {
@@ -67,7 +87,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       requests.delete(message.id);
       if (message.error) {
         const error = safeError(message.error.message);
-        publish(session, 'provider_error', { error });
+        if (!['session/load', 'session/resume'].includes(pending.method)) publish(session, 'provider_error', { error });
         pending.reject(new Error(error.message));
       } else {
         pending.resolve(message.result);
@@ -75,18 +95,9 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       if (pending.method === 'initialize' && !message.error) {
         initialized = true;
         sendLine(session, { jsonrpc: '2.0', method: 'initialized', params: {} });
-        request('session/new', { cwd: session.root, mcpServers: session.mcp ? [session.mcp.acp] : [] })
-          .then((result) => {
-            sessionId = result.sessionId;
-            updateModels(result);
-            session.ready = true;
-            publish(session, 'ready', {
-              provider,
-              nativeSessionId: sessionId,
-              capabilities: { streaming: true, approval: true, cancellation: true, resume: false },
-            });
-          })
-          .catch(() => {});
+        startSession(message.result.agentCapabilities).catch(() => {
+          publish(session, 'error', { error: 'Could not open the harness session.' });
+        });
       }
       return true;
     }
@@ -95,10 +106,14 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       return true;
     }
     if (message.method === 'session/update') {
+      if (sessionId && message.params?.sessionId && message.params.sessionId !== sessionId) return true;
       const update = message.params?.update || {};
       const kind = update.sessionUpdate;
       if (kind === 'config_option_update') {
         updateModels(update);
+      } else if (!session.ready && session.resumeId) {
+        // session/load can replay old messages and tool calls before it resolves.
+        return true;
       } else if (kind === 'agent_message_chunk') {
         const content = update.content || {};
         if (content.type === 'text') publish(session, 'assistant_delta', { text: content.text || '', turnId: active });

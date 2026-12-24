@@ -66,13 +66,21 @@ export function createCodexAdapter(session, sendLine, publish) {
   }
 
   async function startThread() {
-    const result = await request('thread/start', {
+    const options = {
       approvalPolicy: 'on-request',
       cwd: session.root,
-      ephemeral: true,
       ...(session.mcp && { config: { mcp_servers: { ragflow_session: session.mcp.codex } } }),
       sandbox: 'workspace-write',
-    });
+    };
+    let result;
+    if (session.resumeId) {
+      result = await request('thread/resume', {
+        ...options, threadId: session.resumeId, excludeTurns: true,
+      }).catch(() => null);
+    }
+    const resumed = Boolean(session.resumeId && result?.thread?.id === session.resumeId);
+    const persist = Boolean(session.chatId && !session.mcp);
+    if (!resumed) result = await request('thread/start', { ...options, ephemeral: !persist });
     threadId = result.thread.id;
     listModels(result.model).catch(()=>publish(session,'models',{choices:[],currentModel:result.model}));
     ready = true;
@@ -80,11 +88,12 @@ export function createCodexAdapter(session, sendLine, publish) {
     publish(session, 'ready', {
       provider: 'codex',
       nativeSessionId: threadId,
+      resumed,
       capabilities: {
         streaming: true,
         approval: true,
         cancellation: true,
-        resume: false,
+        resume: persist,
       },
     });
   }

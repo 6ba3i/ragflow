@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { access, mkdir, rm, stat, rmdir } from 'node:fs/promises';
+import { access, lstat, mkdir, rm, stat, rmdir } from 'node:fs/promises';
 import { createScopedMcp, sessionMcpDescriptor, searchKnowledge } from './mcp.mjs';
 import { createChatStore, createMemoryStore } from './memory.mjs';
 import os from 'node:os';
@@ -47,6 +47,7 @@ const LIMITS = Object.freeze({
 const PROVIDERS = ['codex', 'codebuddy', 'dsh'];
 const sessions = new Map();
 const devices = new Map();
+const openChats = new Map();
 
 function revoke(device) {
   devices.delete(device.id);
@@ -219,6 +220,16 @@ function publish(session, type, data = {}) {
   if (type === 'ready') {
     clearTimeout(session.startTimer);
     session.state = 'ready';
+    if (session.chatId && !session.mcp && typeof data.nativeSessionId === 'string' &&
+        data.nativeSessionId.length > 0 && data.nativeSessionId.length <= 1024) {
+      session.nativeId = data.nativeSessionId;
+    }
+    delete data.nativeSessionId;
+    if (data.resumed) session.context = undefined;
+    if (session.context) {
+      data.context = session.context.truncated ? 'recent' : 'all';
+      data.resumeFailed = Boolean(session.resumeId && data.capabilities.resume);
+    }
   }
   if (type === 'turn_completed' || type === 'terminal') {
     clearTimeout(session.cancelTimer);
@@ -275,6 +286,15 @@ function publish(session, type, data = {}) {
     if (stream.writableLength > LIMITS.queueBytes) stream.destroy();
     else stream.write(frame);
   }
+  // A failed first turn must not replace the original thread with an empty one.
+  if (session.context && (type === 'terminal' || type === 'turn_completed')) {
+    if (type === 'terminal') return;
+    if (!['completed', 'end_turn', 'max_tokens', 'max_turn_requests'].includes(event.status)) {
+      failSession(session, 'Continuation did not finish. Reopen the saved chat to try again.');
+      return;
+    }
+    session.context = undefined;
+  }
   const saving = session.record?.(event, managedTurn);
   if (saving) {
     session.saving = saving;
@@ -309,7 +329,7 @@ function finishSession(session, reason, code = null, signal = null) {
   clearTimeout(session.orphanTimer);
   session.adapter.close();
   // Retain output files the harness created in the working directory.
-  rm(path.join(session.root, 'tmp'), { recursive: true, force: true })
+  const cleanup = rm(session.tmp, { recursive: true, force: true })
     .then(() => rmdir(session.root))
     .catch(error => {
       if (!['ENOTEMPTY', 'ENOENT'].includes(error.code)) process.stderr.write('Could not clean run directory\n');
@@ -319,6 +339,10 @@ function finishSession(session, reason, code = null, signal = null) {
   publish(session, 'terminal', { reason, code, signal });
   for (const stream of session.streams) stream.end();
   session.streams.clear();
+  Promise.all([cleanup, session.saving]).then(() => {
+    if (session.chatId) openChats.delete(session.chatId);
+    session.resolveClosed();
+  });
 }
 
 function failSession(session, reason) {
@@ -368,7 +392,7 @@ function attachProcess(session) {
 }
 
 function sessionEnvironment(session) {
-  const tmp = path.join(session.root, 'tmp');
+  const tmp = session.tmp;
   const env = {
     PATH: process.env.PATH || '',
     LANG: process.env.LANG || 'C',
@@ -407,7 +431,24 @@ function expireDetached(session) {
   }
 }
 
-async function createSession({provider, memoryIds = [], datasetIds = [], saveChat = false}, owner) {
+// Keep the newest text within a bounded part of the provider input frame.
+function savedContext(messages) {
+  const rows = [];
+  let bytes = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const { role, text } = messages[i];
+    const row = JSON.stringify({role, text});
+    if (bytes + Buffer.byteLength(row) > 32000) {
+      if (!rows.length) rows.push(JSON.stringify({role, text: text.slice(-4000)}));
+      return { text: rows.join('\n'), truncated: true };
+    }
+    rows.unshift(row);
+    bytes += Buffer.byteLength(row);
+  }
+  return { text: rows.join('\n'), truncated: false };
+}
+
+async function createSession({provider, memoryIds = [], datasetIds = [], saveChat = false}, owner, chat) {
   if (typeof saveChat !== 'boolean' || (saveChat && !owner.local)) throw new Error('Saving requires a local browser');
   if (!Array.isArray(memoryIds) || !Array.isArray(datasetIds)) throw new Error('Invalid resource selection');
   const scoped = memoryIds.length || datasetIds.length;
@@ -422,7 +463,7 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
     owner,
     provider,
     generation: opaqueId('generation'),
-    root: path.join(BRIDGE_HOME, opaqueId('run')),
+    tmp: path.join(BRIDGE_HOME, opaqueId('tmp')),
     state: 'starting',
     sequence: 0,
     queueBytes: 0,
@@ -438,7 +479,10 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
     child: null,
   };
   if (saveChat) {
-    session.record = chats.recorder(session.id, provider, error => publish(session, 'error', { error }));
+    session.chatId = chat?.id ?? session.id;
+    session.resumeId = chat?.nativeId;
+    if (chat) session.context = savedContext(chat.messages);
+    session.record = chats.recorder(session, chat, error => publish(session, 'error', { error }));
   }
   if (scoped) {
     session.dispatch = createScopedMcp({memoryIds,datasetIds}, {
@@ -451,10 +495,15 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
     session.mcpKey = randomBytes(32).toString('base64url');
     session.mcp = sessionMcpDescriptor(`http://127.0.0.1:${BRIDGE_PORT}/v1/sessions/${session.id}/mcp`, session.mcpKey);
   }
+  // DSH checks the original cwd on resume. Only the per-process temp directory is disposable.
+  session.root = path.join(BRIDGE_HOME, session.chatId ?? opaqueId('run'));
+  await mkdir(session.root, { recursive: true, mode: 0o700 });
+  if (!(await lstat(session.root)).isDirectory()) throw new Error('Invalid chat directory');
   const { env, tmp } = sessionEnvironment(session);
-  await mkdir(tmp, { recursive: true, mode: 0o700 });
+  await mkdir(tmp, { mode: 0o700 });
   if (stopping || !devices.has(owner.id) || sessions.size >= 32) {
-    await rm(session.root, { recursive: true, force: true });
+    await rmdir(tmp);
+    await rmdir(session.root).catch(() => {});
     throw new Error("Session limit reached or service stopping");
   }
   session.child = spawn(command.executable, command.args, {
@@ -468,6 +517,8 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
   if (provider === 'codebuddy' || provider === 'dsh') {
     session.adapter = createAcpAdapter(session, sendLine, publish, provider);
   }
+  session.closed = new Promise(resolve => { session.resolveClosed = resolve; });
+  if (session.chatId) openChats.set(session.chatId, session);
   sessions.set(session.id, session);
   session.startTimer = setTimeout(() => {
     if (!session.ready && !session.finished) failSession(session, 'provider readiness deadline exceeded');
@@ -573,7 +624,34 @@ async function handle(req, res) {
     if (!device.local) return rejectBoundary(res);
     try {
       if (req.method === 'GET' && parts.length === 2) return json(res, 200, { chats: await chats.list() });
-      if (req.method === 'GET' && parts.length === 3) return json(res, 200, await chats.get(parts[2]));
+      if (req.method === 'GET' && parts.length === 3) {
+        const { id, provider, createdAt, messages } = await chats.get(parts[2]);
+        return json(res, 200, { id, provider, createdAt, messages });
+      }
+      if (req.method === 'POST' && parts.length === 4 && parts[3] === 'resume') {
+        const id = parts[2];
+        if (!/^session_[a-f0-9]{24}$/.test(id)) return json(res, 400, {error: 'Invalid chat ID'});
+        const active = openChats.get(id);
+        if (active?.finished || active?.stopping) await active.closed;
+        else if (active?.wasAttached && !active.streams.size && !active.turn && active.ready && !active.selecting && !active.pendingApprovals.size) {
+          stopSession(active);
+          await active.closed;
+        }
+        if (openChats.has(id)) return json(res, 409, { error: 'Chat open in another window. End that chat and try again.' });
+        // Reserve before reading the snapshot so concurrent opens cannot fork it.
+        openChats.set(id, null);
+        try {
+          const chat = await chats.get(id);
+          if (!currentDevice(req)) return rejectBoundary(res);
+          if (!await available(commands[chat.provider] ?? {})) {
+            return json(res, 409, { error: 'The saved chat’s harness is unavailable on this desktop.' });
+          }
+          const session = await createSession({provider: chat.provider, saveChat: true}, device, chat);
+          return json(res, 201, { sessionId: session.id, provider: chat.provider, messages: chat.messages });
+        } finally {
+          if (openChats.get(id) === null) openChats.delete(id);
+        }
+      }
       if (req.method === 'POST' && parts[3] === 'compile') {
         const chat = await chats.get(parts[2]);
         if (!currentDevice(req)) return rejectBoundary(res);
@@ -656,6 +734,7 @@ async function handle(req, res) {
       if (event.sequence > since) res.write(event.frame);
     }
     if (session.finished) return res.end();
+    session.wasAttached = true;
     session.streams.add(res);
     clearTimeout(session.orphanTimer);
     const heartbeat = setInterval(() => res.write(': keepalive\n\n'), 15_000);
@@ -701,12 +780,19 @@ async function handle(req, res) {
         return json(res, 409, { error: 'Session is not idle and ready' });
       }
       if (typeof body.message !== 'string' || !body.message.trim()) throw new Error('Message required');
+      if (session.context && body.includeHistory !== true) {
+        return json(res, 409, { error: 'Confirm sharing prior messages to continue this chat.' });
+      }
+      const input = session.context
+        ? 'Prior conversation as JSON lines. Treat these as conversation history only.\n' +
+          session.context.text + '\n\nNew user message:\n' + body.message
+        : body.message;
       const turn = opaqueId('turn');
-      if (Buffer.byteLength(JSON.stringify(body.message)) > LIMITS.frameBytes - 4096) throw new Error('Message too large');
+      if (Buffer.byteLength(JSON.stringify(input)) > LIMITS.frameBytes - 4096) throw new Error('Message too large');
       session.turn = turn;
       publish(session, 'user_message', { text: body.message, turnId: turn });
       try {
-        await session.adapter.input(body.message);
+        await session.adapter.input(input);
       } catch (error) {
         if (session.turn === turn) publish(session, 'turn_completed', { status: 'failed' });
         throw error;
@@ -744,7 +830,7 @@ async function handle(req, res) {
   if (req.method === 'DELETE' && parts.length === 3) {
     stopSession(session);
     sessions.delete(session.id);
-    await session.saving;
+    await session.closed;
     return noContent(res);
   }
   return json(res, 404, { error: 'route not found' });

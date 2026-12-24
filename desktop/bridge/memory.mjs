@@ -77,14 +77,18 @@ async function atomicWrite(location, content, create = false) {
 
 export function createChatStore(home) {
   const root = path.join(home, 'chats');
-  const valid = id => /^session_[a-f0-9]{24}$/.test(id);
+  const valid = id => typeof id === 'string' && /^session_[a-f0-9]{24}$/.test(id);
   async function get(id) {
     if (!valid(id)) throw failure(400, 'Invalid chat ID');
     await existingDirectory(root);
     const raw = await read(path.join(root, id + '.json'), MAX_BYTES * 7);
     if (!raw) throw failure(404, 'Saved chat unavailable');
     const chat = JSON.parse(raw);
-    if (chat.id !== id || !Array.isArray(chat.messages)) throw failure(409, 'Invalid saved chat');
+    if (chat?.id !== id || !Array.isArray(chat.messages) || chat.messages.length > 512 ||
+        chat.messages.some(item => !['user', 'assistant'].includes(item?.role) || typeof item.text !== 'string') ||
+        (chat.nativeId !== undefined && (typeof chat.nativeId !== 'string' || !chat.nativeId || chat.nativeId.length > 1024))) {
+      throw failure(409, 'Invalid saved chat');
+    }
     return chat;
   }
 
@@ -100,11 +104,12 @@ export function createChatStore(home) {
     return rows.sort((a,b) => b.createdAt.localeCompare(a.createdAt));
   }
 
-  function recorder(id, provider, onError) {
-    const messages = [];
-    const createdAt = new Date().toISOString();
+  function recorder(session, chat, onError) {
+    const { chatId: id, provider } = session;
+    const messages = chat ? [...chat.messages] : [];
+    const createdAt = chat?.createdAt ?? new Date().toISOString();
     let writes = Promise.resolve();
-    let size = 0;
+    let size = messages.reduce((bytes, item) => bytes + Buffer.byteLength(item.text), 0);
     let changed = false;
     let stopped = false;
     return (event, turnId) => {
@@ -112,7 +117,7 @@ export function createChatStore(home) {
       if (event.type === 'turn_completed' || event.type === 'terminal') {
         if (!changed) return;
         changed = false;
-        const content = JSON.stringify({id, provider, createdAt, messages});
+        const content = JSON.stringify({id, provider, createdAt, messages, nativeId: session.nativeId});
         writes = writes.then(async () => {
           await directory(root);
           await atomicWrite(path.join(root, id + '.json'), content);
