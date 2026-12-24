@@ -1,4 +1,6 @@
 import { useMemo, useState } from 'react';
+import { useNavigate } from 'react-router';
+import { Routes } from '@/routes-base';
 
 type Provider = {
   provider: 'codex' | 'codebuddy' | 'dsh';
@@ -42,6 +44,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export default function HarnessDemo() {
+  const navigate = useNavigate();
   const [bootstrapToken, setBootstrapToken] = useState('');
   const [capability, setCapability] = useState('');
   const [providers, setProviders] = useState<Provider[]>([]);
@@ -154,9 +157,9 @@ export default function HarnessDemo() {
             </div>
           </div>
           <div className="mb-3 text-xs font-semibold uppercase tracking-wider text-[#a0a0aa]">Workspace</div>
-          <div className="rounded-xl bg-[#f0efff] px-3 py-2.5 text-sm font-medium text-[#5c51b8]">Chat with harnesses</div>
-          <div className="mt-2 px-3 py-2.5 text-sm text-[#6d6d77]">Memory</div>
-          <div className="px-3 py-2.5 text-sm text-[#6d6d77]">Knowledge</div>
+          <button className="w-full rounded-xl bg-[#f0efff] px-3 py-2.5 text-left text-sm font-medium text-[#5c51b8]" onClick={() => navigate(Routes.HarnessDemo)}>Chat with harnesses</button>
+          <button className="mt-2 w-full px-3 py-2.5 text-left text-sm text-[#6d6d77] hover:text-[#5c51b8]" onClick={() => navigate(Routes.Memories)}>Memory</button>
+          <button className="w-full px-3 py-2.5 text-left text-sm text-[#6d6d77] hover:text-[#5c51b8]" onClick={() => navigate(Routes.Datasets)}>Knowledge</button>
           <div className="mt-6 border-t border-[#eeeeF1] pt-5 text-xs leading-5 text-[#888893]">
             Providers stay installed and authenticated by you. This bridge only manages the local session boundary.
           </div>
