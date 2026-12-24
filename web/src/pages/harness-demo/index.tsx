@@ -72,24 +72,28 @@ const knownProviders: Provider[] = [
   { provider: 'codex', configured: false, available: false },
   { provider: 'codebuddy', configured: false, available: false },
   { provider: 'dsh', configured: false, available: false },
+  { provider: 'claude', configured: false, available: false },
 ];
 
 const providerLabels: Record<ProviderName, string> = {
   codex: 'Codex',
   codebuddy: 'CodeBuddy',
   dsh: 'DeepSeek Harness',
+  claude: 'Claude Code',
 };
 
 const providerProtocols: Record<ProviderName, string> = {
   codex: 'Codex App Server',
   codebuddy: 'Agent Client Protocol',
   dsh: 'Agent Client Protocol',
+  claude: 'Claude Code stream-json',
 };
 
 const providerInitials: Record<ProviderName, string> = {
   codex: 'CX',
   codebuddy: 'CB',
   dsh: 'DS',
+  claude: 'CL',
 };
 
 function eventText(event?: BridgeEvent) {
@@ -1172,7 +1176,8 @@ export default function HarnessDemo() {
                                 <>
                                   {attempt ? 'Reconnected' : 'Connected'} at{' '}
                                   {bridge?.checkedAt} · {connectedCount} of{' '}
-                                  {knownProviders.length} executables available
+                                  {displayedProviders.length} executables
+                                  available
                                 </>
                               )}
                         </span>
@@ -1376,7 +1381,7 @@ export default function HarnessDemo() {
                       <div className="server-row">
                         <span>Available</span>
                         <b>
-                          {connectedCount} / {providers.length || 3}
+                          {connectedCount} / {displayedProviders.length}
                         </b>
                       </div>
                       <div className="server-row">

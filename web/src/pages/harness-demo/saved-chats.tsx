@@ -2,7 +2,7 @@ import { useState } from 'react';
 
 import { Button } from '@/components/ui/button';
 
-export type ProviderName = 'codex' | 'codebuddy' | 'dsh';
+export type ProviderName = 'codex' | 'codebuddy' | 'dsh' | 'claude';
 
 export type Entry = {
   id: string;
