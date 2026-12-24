@@ -283,19 +283,30 @@ function attachProcess(session) {
 }
 
 function sessionEnvironment(session) {
-  const home = path.join(session.root, 'home');
   const tmp = path.join(session.root, 'tmp');
   const env = {
     PATH: process.env.PATH || '',
     LANG: process.env.LANG || 'C',
     LC_ALL: process.env.LC_ALL || 'C',
     TERM: 'dumb',
-    HOME: home,
+    // Keep the provider's native home so its own login and configuration remain authoritative.
+    HOME: process.env.HOME || os.homedir(),
     TMPDIR: tmp,
   };
-  if (session.provider === 'codex') env.CODEX_HOME = path.join(home, 'codex');
-  if (session.provider === 'dsh') env.DSH_HOME = path.join(home, 'dsh');
-  return { env, home, tmp };
+  for (const name of [
+    'CODEX_HOME',
+    'DSH_HOME',
+    'DSH_AGENTS_HOME',
+    'CODEBUDDY_CONFIG_DIR',
+    'CODEBUDDY_AUTH_FILE_PATH',
+    'DEEPSEEK_API_KEY',
+    'OPENAI_API_KEY',
+    'ANTHROPIC_API_KEY',
+    'CODEBUDDY_API_KEY',
+  ]) {
+    if (process.env[name]) env[name] = process.env[name];
+  }
+  return { env, tmp };
 }
 
 async function createSession(provider) {
@@ -321,11 +332,8 @@ async function createSession(provider) {
     cancelTimer: null,
     child: null,
   };
-  const { env, home, tmp } = sessionEnvironment(session);
-  await mkdir(home, { recursive: true, mode: 0o700 });
+  const { env, tmp } = sessionEnvironment(session);
   await mkdir(tmp, { recursive: true, mode: 0o700 });
-  if (provider === 'codex') await mkdir(env.CODEX_HOME, { recursive: true, mode: 0o700 });
-  if (provider === 'dsh') await mkdir(env.DSH_HOME, { recursive: true, mode: 0o700 });
   await mkdir(session.root, { recursive: true, mode: 0o700 });
   session.child = spawn(command.executable, command.args, {
     cwd: session.root,
