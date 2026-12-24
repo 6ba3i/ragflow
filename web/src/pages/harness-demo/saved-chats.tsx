@@ -9,17 +9,29 @@ export type Entry = {
   createdAt: string;
   count: number;
 };
-type Chat = Entry & { messages: { id: string; role: string; text: string }[] };
+export type Chat = Entry & {
+  messages: { id: string; role: string; text: string }[];
+};
 
 export default function SavedChats({
   request,
   id,
   onBack,
+  onContinue,
+  canContinue,
+  hasSession,
+  opening,
+  openError,
   onCompiled,
 }: {
   id: string;
   request: <T>(path: string, init?: RequestInit) => Promise<T>;
   onBack: () => void;
+  onContinue: () => void;
+  canContinue: boolean;
+  hasSession: boolean;
+  opening: boolean;
+  openError: string;
   onCompiled: () => void;
 }) {
   const [chat, setChat] = useState<Chat>();
@@ -61,22 +73,35 @@ export default function SavedChats({
     <section className="screen active">
       <div className="screen-body share-scroll space-y-4">
         <div className="flex flex-wrap items-center gap-3">
-          <Button variant="outline" disabled={busy} onClick={onBack}>
+          <Button variant="outline" disabled={busy || opening} onClick={onBack}>
             Back to chat
           </Button>
           <h1 className="view-title truncate">
             {chat?.title || chat?.provider || 'Saved chat'}
           </h1>
           {chat && (
-            <Button disabled={busy} onClick={compile}>
-              Copy transcript to Memory
-            </Button>
+            <>
+              <Button
+                className="btn primary"
+                disabled={busy || !canContinue}
+                onClick={onContinue}
+              >
+                {opening ? 'Opening…' : 'Continue chat'}
+              </Button>
+              <Button disabled={busy || opening} onClick={compile}>
+                Copy transcript to Memory
+              </Button>
+            </>
           )}
         </div>
         <p className="view-sub">
-          Read-only local history. Opening a transcript sends nothing to the
-          harness.
+          {hasSession &&
+            (canContinue
+              ? 'Continuing ends your current chat. '
+              : 'Finish the current turn before continuing. ')}
+          Opening this chat sends no messages. Follow-ups are saved here.
         </p>
+        {openError && <p role="alert">{openError}</p>}
         {status && <p role="status">{status}</p>}
         {chat?.messages.map((message) => (
           <article className="card" key={message.id}>
