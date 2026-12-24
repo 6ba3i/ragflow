@@ -1,0 +1,122 @@
+.harness-demo .memory-workspace .memory-titlebar {
+  align-items: center;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+}
+.harness-demo .memory-workspace .memory-actions {
+  flex-wrap: wrap;
+}
+.harness-demo .memory-search,
+.harness-demo .memory-create {
+  padding: 10px;
+}
+.harness-demo .memory-search {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.harness-demo .memory-search-results {
+  padding: 12px;
+  max-height: 240px;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--border-default);
+}
+.harness-demo .memory-result {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.harness-demo .memory-result > span,
+.harness-demo .memory-result > strong {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.harness-demo .memory-create {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.harness-demo .memory-editor-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-default);
+}
+.harness-demo .memory-share {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.harness-demo .memory-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.harness-demo .memory-alert {
+  margin: 8px 12px;
+  padding: 10px;
+  background: var(--bg-card);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.harness-demo .memory-history {
+  max-height: 250px;
+  overflow-y: auto;
+  padding: 12px;
+  border-top: 1px solid var(--border-default);
+}
+.harness-demo .memory-version {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border-default);
+}
+.harness-demo .memory-version-details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.harness-demo .memory-workspace .source-editor {
+  min-height: 250px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .harness-demo .memory-workspace .wiki-workspace {
+    flex-direction: column;
+    overflow-y: auto;
+  }
+  .harness-demo .memory-workspace .page-tree {
+    width: 100%;
+    flex: 0 0 auto;
+    max-height: 260px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border-default);
+  }
+  .harness-demo .memory-workspace .editor-pane {
+    flex: 1 0 400px;
+  }
+  .harness-demo .memory-workspace .memory-head {
+    padding-inline: 10px;
+  }
+  .harness-demo .memory-workspace .editor-top {
+    height: auto;
+    min-height: 43px;
+    flex-wrap: wrap;
+  }
+}
