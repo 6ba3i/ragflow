@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { mkdir, open, readdir, rename, unlink, lstat } from 'node:fs/promises';
+import { mkdir, open, readdir, rename, unlink, lstat, link } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 
@@ -23,6 +23,15 @@ async function directory(location) {
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw failure(400, 'unsafe memory directory');
 }
 
+async function existingDirectory(location) {
+  try {
+    const stat = await lstat(location);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw failure(400, 'unsafe memory directory');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
 async function read(location, maxBytes = MAX_BYTES) {
   let file;
   try {
@@ -39,7 +48,7 @@ async function read(location, maxBytes = MAX_BYTES) {
   }
 }
 
-async function atomicWrite(location, content) {
+async function atomicWrite(location, content, create = false) {
   const temporary = `${location}.${randomUUID()}.tmp`;
   let file;
   try {
@@ -48,7 +57,16 @@ async function atomicWrite(location, content) {
     await file.sync();
     await file.close();
     file = null;
-    await rename(temporary, location);
+    if (create) {
+      try {
+        await link(temporary, location);
+      } catch (error) {
+        if (error.code === 'EEXIST') throw failure(409, 'memory page already exists');
+        throw error;
+      }
+    } else {
+      await rename(temporary, location);
+    }
   } finally {
     await file?.close();
     await unlink(temporary).catch((error) => {
@@ -61,6 +79,7 @@ export function createMemoryStore(home) {
   const root = path.join(path.resolve(home), 'memory');
   const archive = path.join(path.resolve(home), 'memory-history');
   let queue = Promise.resolve();
+  const index = new Map();
 
   function serialized(operation) {
     const pending = queue.then(operation);
@@ -70,11 +89,26 @@ export function createMemoryStore(home) {
 
   async function get(value = 'MEMORY.md') {
     const name = pageName(value);
+    await existingDirectory(root);
     const content = await read(path.join(root, name));
-    return { path: name, content: content ?? '', revision: hash(content ?? ''), exists: content !== null };
+    const revision = hash(content ?? '');
+    const managed = await state(name);
+    return { path: name, content: content ?? '', revision, exists: content !== null, protected: content !== null && (!managed || managed.protected || managed.revision !== revision) };
+  }
+
+  async function state(name) {
+    await existingDirectory(archive);
+    const content = await read(path.join(archive, `${name}.state.json`), 4096);
+    return content === null ? null : JSON.parse(content);
+  }
+
+  async function recordState(name, value) {
+    await directory(archive);
+    await atomicWrite(path.join(archive, `${name}.state.json`), JSON.stringify(value));
   }
 
   async function list() {
+    await existingDirectory(root);
     let entries;
     try {
       entries = await readdir(root, { withFileTypes: true });
@@ -87,6 +121,7 @@ export function createMemoryStore(home) {
       if (entry.isFile() && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.md$/.test(entry.name)) {
         const { content, ...page } = await get(entry.name);
         pages.push({ ...page, bytes: Buffer.byteLength(content) });
+        if (pages.length > 512) throw failure(413, 'too many memory pages');
       }
     }
     return pages;
@@ -123,14 +158,18 @@ export function createMemoryStore(home) {
     if (latest.revision !== revision || latest.exists !== current.exists) {
       throw failure(409, 'memory revision conflict', { revision: latest.revision });
     }
-    await atomicWrite(path.join(root, name), content);
-    const saved = { path: name, content, revision: hash(content), exists: true };
+    if (source !== 'compiled') await recordState(name, { protected: true });
+    // shortcut: external editors cannot join this process lock, use bridge saves for coordinated edits.
+    await atomicWrite(path.join(root, name), content, !current.exists);
+    const saved = { path: name, content, revision: hash(content), exists: true, protected: source !== 'compiled' };
     await snapshot(saved, source);
+    if (source === 'compiled') await recordState(name, { protected: false, revision: saved.revision });
     return saved;
   }
 
   async function history(value = 'MEMORY.md') {
     const name = pageName(value);
+    await existingDirectory(archive);
     let entries;
     try {
       entries = await readdir(archive);
@@ -141,7 +180,7 @@ export function createMemoryStore(home) {
     const versions = [];
     for (const entry of entries) {
       if (entry.startsWith(`${name}.`) && /^[a-f0-9]{64}\.json$/.test(entry.slice(name.length + 1))) {
-        const stored = await read(path.join(archive, entry), MAX_BYTES * 6);
+        const stored = await read(path.join(archive, entry), MAX_BYTES * 6 + 4096);
         if (stored === null) continue;
         const { content, ...version } = JSON.parse(stored);
         versions.push({ ...version, bytes: Buffer.byteLength(content) });
@@ -156,12 +195,73 @@ export function createMemoryStore(home) {
       if (typeof targetRevision !== 'string' || !/^[a-f0-9]{64}$/.test(targetRevision)) {
         throw failure(400, 'invalid memory history revision');
       }
-      const raw = await read(path.join(archive, `${name}.${targetRevision}.json`), MAX_BYTES * 6);
+      await existingDirectory(archive);
+      const raw = await read(path.join(archive, `${name}.${targetRevision}.json`), MAX_BYTES * 6 + 4096);
       if (raw === null) throw failure(404, 'memory history revision not found');
       const stored = JSON.parse(raw);
       if (stored.path !== name || hash(stored.content) !== targetRevision) throw failure(409, 'memory history is inconsistent');
       return writePage({ path: name, content: stored.content, revision }, 'restore');
     });
+  }
+
+  function compile({ id, provider, messages, createdAt }) {
+    return serialized(async () => {
+      if (typeof id !== 'string' || !id || id.length > 512 || typeof provider !== 'string' || provider.length > 100) {
+        throw failure(400, 'memory source session and provider are required');
+      }
+      if (!Array.isArray(messages) || messages.length > 512) throw failure(400, 'invalid memory source messages');
+      const selected = messages.filter((message) => message && (message.role === 'user' || message.role === 'assistant'));
+      if (!selected.length) return { skipped: true, reason: 'no conversation messages' };
+      if (selected.some((message) => typeof message.text !== 'string' || Buffer.byteLength(message.text) > MAX_BYTES)) {
+        throw failure(400, 'invalid memory source text');
+      }
+      if (selected.reduce((bytes, message) => bytes + Buffer.byteLength(message.text), 0) > MAX_BYTES) {
+        throw failure(413, 'memory source content too large');
+      }
+      const name = `conversation-${hash(id).slice(0, 24)}.md`;
+      const current = await get(name);
+      const managed = await state(name);
+      if (current.exists && (!managed || managed.protected || managed.revision !== current.revision)) {
+        return { ...current, skipped: true, reason: 'manual edits are protected' };
+      }
+      const plain = (value) => String(value ?? '').replace(/[\r\n`]/g, ' ').slice(0, 512);
+      const sections = selected.map((message, position) => {
+        const provenance = `Source message ${plain(message.id || position + 1)}${message.turnId ? `, turn ${plain(message.turnId)}` : ''}`;
+        return `## ${message.role === 'user' ? 'User' : 'Assistant'}\n\n${provenance}\n\n${message.text}`;
+      });
+      const content = `# Conversation memory\n\nSource session ${plain(id)}\n\nProvider ${plain(provider)}\n\nCreated ${plain(createdAt)}\n\nCompilation preserves the opted-in conversation verbatim and makes no inferred claims.\n\n${sections.join('\n\n')}\n`;
+      if (content === current.content) return current;
+      return writePage({ path: name, content, revision: current.revision }, 'compiled');
+    });
+  }
+
+  async function search(query, allowedPages) {
+    if (typeof query !== 'string' || !query.trim() || query.length > 512) throw failure(400, 'memory query is required');
+    if (allowedPages !== undefined && !Array.isArray(allowedPages)) throw failure(400, 'invalid memory page scope');
+    const names = allowedPages === undefined ? (await list()).map((page) => page.path) : [...new Set(allowedPages.map(pageName))];
+    if (names.length > 512) throw failure(413, 'too many memory pages');
+    const terms = [...new Set(query.toLocaleLowerCase().match(/[\p{L}\p{N}_-]+/gu) || [])];
+    if (!terms.length || terms.length > 32) throw failure(400, 'memory query must contain between 1 and 32 terms');
+    const results = [];
+    for (const name of names) {
+      const page = await get(name);
+      if (!page.exists) continue;
+      let cached = index.get(name);
+      if (!cached || cached.revision !== page.revision) {
+        const lines = page.content.split('\n');
+        cached = { revision: page.revision, lines, lower: lines.map((line) => line.toLocaleLowerCase()) };
+        index.set(name, cached);
+        if (index.size > 64) index.delete(index.keys().next().value);
+      }
+      for (let line = 0; line < cached.lines.length; line++) {
+        const score = terms.filter((term) => cached.lower[line].includes(term)).length;
+        if (!score) continue;
+        results.push({ path: name, revision: page.revision, line: line + 1, citation: `${name}:${line + 1}`, snippet: cached.lines[line].slice(0, 500), score });
+        results.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path) || a.line - b.line);
+        if (results.length > 20) results.pop();
+      }
+    }
+    return results;
   }
 
   return {
@@ -170,5 +270,7 @@ export function createMemoryStore(home) {
     save: (input) => serialized(() => writePage(input, 'manual')),
     history,
     restore,
+    compile,
+    search,
   };
 }
