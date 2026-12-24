@@ -41,10 +41,12 @@ for arg in "$@"; do
   esac
 done
 
-if ! cargo tauri --version >/dev/null 2>&1; then
+tauri=(cargo tauri)
+if [ -x "$here/node_modules/.bin/tauri" ]; then
+  tauri=("$here/node_modules/.bin/tauri")
+elif ! cargo tauri --version >/dev/null 2>&1; then
   cat >&2 <<'EOF'
-tauri-cli is missing. Install it once:
-    cargo install tauri-cli --version "^2" --locked
+Install the desktop CLI with npm ci in the desktop directory.
 EOF
   exit 1
 fi
@@ -69,7 +71,7 @@ regen_icons() {
     return 0
   fi
   echo "=== icons ==="
-  cargo tauri icon -o "$here/src-tauri/icons" "$here/app-icon.png"
+  "${tauri[@]}" icon -o "$here/src-tauri/icons" "$here/app-icon.png"
   rm -rf "$here/src-tauri/icons/android" "$here/src-tauri/icons/ios"
   rm -f "$here"/src-tauri/icons/Square*.png "$here"/src-tauri/icons/StoreLogo.png \
     "$here"/src-tauri/icons/64x64.png "$here"/src-tauri/icons/icon.png
@@ -150,6 +152,12 @@ if [ "$mode" = icons ]; then
 fi
 
 if [ "$engine" = on ]; then
+  if [ "$(uname -s)" = Linux ]; then
+    # Keep the native bridge address out of the running browser preview.
+    export RAGFLOW_DESKTOP_WEB_DIST="$repo_root/.cache/ragflow-harness-web"
+    (cd "$repo_root/web" && VITE_BRIDGE_URL='' VITE_BRIDGE_PORT=43190 \
+      ./node_modules/.bin/vite build --mode desktop --outDir "$RAGFLOW_DESKTOP_WEB_DIST" --emptyOutDir)
+  fi
   echo "=== engine ==="
   bash "$repo_root/build.sh" --desktop ${release_size:+"$release_size"}
 fi
@@ -164,10 +172,10 @@ if [ "$mode" = dev ]; then
   # at the same tree the packaged app would carry.
   export RAGFLOW_SIDECAR="${RAGFLOW_SIDECAR:-$repo_root/bin/ragflow-desktop}"
   export RAGFLOW_DICT_PATH="${RAGFLOW_DICT_PATH:-$(cd "$repo_root/bin/resource" && pwd)}"
-  exec cargo tauri dev "${extra[@]+"${extra[@]}"}"
+  exec "${tauri[@]}" dev "${extra[@]+"${extra[@]}"}"
 fi
 
-if [ "$(uname -s)" = "Linux" ] && [ -z "${LDAI_RUNTIME_FILE:-}" ]; then
+if [ "$(uname -s)" = "Linux" ] && [ -z "${LDAI_RUNTIME_FILE:-}" ] && [[ " ${extra[*]} " != *" --bundles deb "* ]]; then
   if runtime="$(appimage_runtime)"; then
     export LDAI_RUNTIME_FILE="$runtime"
   else
@@ -175,7 +183,7 @@ if [ "$(uname -s)" = "Linux" ] && [ -z "${LDAI_RUNTIME_FILE:-}" ]; then
   fi
 fi
 
-cargo tauri build "${extra[@]+"${extra[@]}"}"
+"${tauri[@]}" build "${extra[@]+"${extra[@]}"}"
 
 bundle="$here/src-tauri/target/release/bundle"
 for artifact in "$bundle"/macos/*.app "$bundle"/dmg/*.dmg "$bundle"/nsis/*.exe \

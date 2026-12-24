@@ -1,6 +1,21 @@
 # RAGFlow Desktop harness bridge
 
-The browser preview connects to a local Node bridge. Each chat starts a user-installed executable with its own native sign-in. The bridge uses Codex App Server for Codex and ACP for CodeBuddy and DeepSeek Harness. An available executable does not guarantee a working sign-in or model.
+The Linux app and browser preview each use a local Node bridge. Each chat starts a user-installed executable with its own native sign-in. The bridge uses Codex App Server for Codex and ACP for CodeBuddy and DeepSeek Harness. An available executable does not guarantee a working sign-in or model.
+
+## Linux desktop app
+
+Open **RAGFlow Harness** from Applications. The Tauri window starts the embedded Go engine and the local bridge. Closing the window stops both. The app uses the system WebKitGTK 4.1 runtime, Node.js 20 or later and `flock`. Make the installed `codex`, `codebuddy` and `dsh` executables available on the desktop session's PATH or set the absolute paths described below.
+
+The default workspace is `~/.local/share/ai.infini.ragflow.harness/data`, with chat history and Memory under `bridge/`. The preview keeps its own history. Startup diagnostics are in `~/.local/share/ai.infini.ragflow.harness/logs/engine.log`. The app uses loopback ports 19391, 19393, 19394 and 43190, plus a temporary UI port.
+
+To build the Debian package, prepare the Go desktop native libraries, model assets, web dependencies and Linux Tauri build prerequisites. From the checkout root run
+
+```sh
+(cd desktop && npm ci)
+bash desktop/build.sh --release-size --bundles deb
+```
+
+The package lands in `desktop/src-tauri/target/release/bundle/deb/`. The build compiles a separate frontend in `.cache/ragflow-harness-web`. Use `--no-engine` only with a previously built native engine that embeds the same bridge port.
 
 ## Local preview
 

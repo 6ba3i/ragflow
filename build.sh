@@ -994,9 +994,9 @@ prepare_web_bundle() {
     local npm_script="build"
     local label="web/dist"
     if [ "$variant" = "desktop" ]; then
-        dist="$PROJECT_ROOT/web/dist-desktop"
+        dist="${RAGFLOW_DESKTOP_WEB_DIST:-$PROJECT_ROOT/web/dist-desktop}"
         npm_script="build:desktop"
-        label="web/dist-desktop"
+        label="${dist#"$PROJECT_ROOT/"}"
     fi
     local target="$PROJECT_ROOT/internal/webui/dist"
 
