@@ -20,7 +20,7 @@ function safeProviderError(params) {
   };
 }
 
-export function createCodexAdapter(session, sendLine, publish) {
+export function createCodexAdapter(session, sendLine, publish, failSession) {
   let nextId = 1;
   let initialized = false;
   let threadId = null;
@@ -34,31 +34,54 @@ export function createCodexAdapter(session, sendLine, publish) {
       return starting;
     }
     cancelPending = false;
-    request('turn/interrupt', { threadId, turnId: activeTurnId }).catch(() => {});
+    const turnId = activeTurnId;
+    request('turn/interrupt', { threadId, turnId }).catch(() => {
+      if (activeTurnId === turnId) failSession(session, 'Codex rejected cancellation. Reopen the chat to continue.');
+    });
     return true;
   }
   let selectedModel;
-  async function listModels(currentModel) {
+  let currentModel;
+  async function listModels() {
     const choices = [];
     let cursor;
-    do {
-      const page = await request('model/list', { cursor, limit:100 });
-      for (const model of page.data) {
-        if (!model.hidden && model.model) choices.push({value:model.model,label:model.displayName || model.model});
-      }
-      cursor = page.nextCursor;
-    } while (cursor && choices.length < 1000);
-    publish(session, 'models', {choices, currentModel});
+    const cursors = new Set();
+    const deadline = Date.now() + 10_000;
+    try {
+      do {
+        const page = await request('model/list', { cursor, limit:100 }, Math.max(1, deadline - Date.now()));
+        for (const model of page.data) {
+          if (!model.hidden && model.model) choices.push({value:model.model,label:model.displayName || model.model});
+        }
+        cursor = page.nextCursor;
+        if (cursor && (cursors.has(cursor) || cursors.size >= 10 || choices.length >= 1000)) throw new Error('Model catalogue exceeds the discovery limit');
+        cursors.add(cursor);
+      } while (cursor);
+      publish(session, 'models', {choices, currentModel, requestedModel:selectedModel !== currentModel ? selectedModel : undefined});
+    } catch {
+      publish(session, 'models', {
+        choices:session.models?.choices ?? [], currentModel,
+        requestedModel:selectedModel !== currentModel ? selectedModel : undefined,
+        error:'Could not load Codex models. Retry model discovery.',
+      });
+    }
   }
 
   const completedMessages = new Set();
+  const proposals = new Map();
   let ready = false;
   const requests = new Map();
 
-  function request(method, params) {
+  function request(method, params, timeoutMs) {
     const id = nextId++;
-    sendLine(session, { jsonrpc: '2.0', id, method, params });
-    return new Promise((resolve, reject) => requests.set(id, { resolve, reject, method }));
+    return new Promise((resolve, reject) => {
+      const timer = timeoutMs && setTimeout(() => {
+        requests.delete(id);
+        reject(new Error('Codex request timed out'));
+      }, timeoutMs);
+      requests.set(id, { resolve, reject, method, timer });
+      sendLine(session, { jsonrpc: '2.0', id, method, params });
+    });
   }
 
   function respond(id, result) {
@@ -74,15 +97,22 @@ export function createCodexAdapter(session, sendLine, publish) {
     };
     let result;
     if (session.resumeId) {
-      result = await request('thread/resume', {
-        ...options, threadId: session.resumeId, excludeTurns: true,
-      }).catch(() => null);
+      try {
+        result = await request('thread/resume', {
+          ...options, threadId: session.resumeId, excludeTurns: true,
+        });
+        if (result?.thread?.id !== session.resumeId) throw new Error('Codex returned a different thread. The saved session was preserved.');
+      } catch (error) {
+        if (error.code !== -32601 &&
+            (error.code !== -32600 || error.message !== `no rollout found for thread id ${session.resumeId}`)) throw error;
+      }
     }
     const resumed = Boolean(session.resumeId && result?.thread?.id === session.resumeId);
     const persist = Boolean(session.chatId && !session.mcp);
     if (!resumed) result = await request('thread/start', { ...options, ephemeral: !persist });
     threadId = result.thread.id;
-    listModels(result.model).catch(()=>publish(session,'models',{choices:[],currentModel:result.model}));
+    currentModel = result.model;
+    void listModels();
     ready = true;
     session.ready = true;
     publish(session, 'ready', {
@@ -101,21 +131,31 @@ export function createCodexAdapter(session, sendLine, publish) {
   function approval(method, id, params) {
     const requestId = randomUUID();
     const permissions = method === 'item/permissions/requestApproval';
+    const fileChange = method === 'item/fileChange/requestApproval';
+    const proposal = proposals.get(params.itemId);
+    const changes = fileChange && proposal && params.threadId === threadId && params.turnId && proposal.turnId === params.turnId
+      ? proposal.changes : undefined;
+    const reviewIncomplete = fileChange && !changes;
     const choices = permissions ? ['accept', 'decline'] : ['accept', 'decline', 'cancel'];
     const availableDecisions = choices.filter(choice =>
       (!params.availableDecisions || params.availableDecisions.includes(choice)) &&
-      (choice !== 'accept' || !params.grantRoot));
+      (choice !== 'accept' || (!params.grantRoot && !reviewIncomplete)));
     session.pendingApprovals.set(requestId, {
       generation: session.generation,
       nativeId: id,
       kind: 'approval',
+      itemId: params.itemId,
       respond(decision) {
         if (!availableDecisions.includes(decision)) throw new Error('Unsupported approval choice');
+        proposals.delete(params.itemId);
         respond(id, permissions
           ? { permissions: decision === 'accept' ? params.permissions : {}, scope: 'turn' }
           : { decision });
       },
-      deny: () => respond(id, permissions ? { permissions: {}, scope: 'turn' } : { decision: 'cancel' }),
+      deny() {
+        proposals.delete(params.itemId);
+        respond(id, permissions ? { permissions: {}, scope: 'turn' } : { decision: 'cancel' });
+      },
     });
     publish(session, 'approval_request', {
       requestId, nativeMethod: method, turnId: params.turnId,
@@ -124,6 +164,7 @@ export function createCodexAdapter(session, sendLine, publish) {
         kind: params.kind, grantRoot: params.grantRoot, itemId: params.itemId,
         permissions: params.permissions ?? params.additionalPermissions,
         networkApprovalContext: params.networkApprovalContext, availableDecisions,
+        changes, reviewIncomplete,
       },
     });
   }
@@ -168,12 +209,13 @@ export function createCodexAdapter(session, sendLine, publish) {
       const pending = requests.get(message.id);
       if (!pending) return true;
       requests.delete(message.id);
-      if (message.error) pending.reject(new Error(message.error.message || 'Codex request failed'));
+      clearTimeout(pending.timer);
+      if (message.error) pending.reject(Object.assign(new Error(message.error.message || 'Codex request failed'), {code:message.error.code}));
       else pending.resolve(message.result);
       if (pending.method === 'initialize' && !message.error) {
         initialized = true;
         sendLine(session, { jsonrpc: '2.0', method: 'initialized' });
-        startThread().catch((error) => publish(session, 'error', { error: error.message }));
+        startThread().catch(() => failSession(session, 'Could not open Codex. Check sign-in and session access, then reopen this chat. The saved session was preserved.'));
       }
       return true;
     }
@@ -194,6 +236,16 @@ export function createCodexAdapter(session, sendLine, publish) {
     if (message.method === 'item/completed' || message.method === 'item/started') {
       const item = message.params?.item;
       const turnId = message.params?.turnId || activeTurnId;
+      if (item?.type === 'fileChange' && message.method === 'item/started' &&
+          message.params?.threadId === threadId && typeof item.id === 'string' &&
+          (proposals.size < 32 || proposals.has(item.id))) {
+        const changes = Array.isArray(item.changes) && item.changes.length > 0 &&
+          item.changes.length <= 32 && item.changes.every(change =>
+            typeof change.path === 'string' && change.path && typeof change.diff === 'string' && change.diff) &&
+          Buffer.byteLength(JSON.stringify(item.changes)) <= 64 * 1024 ? item.changes : undefined;
+        proposals.set(item.id, {turnId, changes});
+      }
+      if (message.method === 'item/completed') proposals.delete(item?.id);
       if (message.method === 'item/completed') completeMessage(item, turnId);
       if (['commandExecution','fileChange','mcpToolCall','dynamicToolCall','webSearch','collabAgentToolCall'].includes(item?.type)) {
         const started = message.method === 'item/started';
@@ -221,6 +273,7 @@ export function createCodexAdapter(session, sendLine, publish) {
       if (activeTurnId && activeTurnId !== turnId) return true;
       starting = false;
       cancelPending = false;
+      proposals.clear();
       for (const item of turn?.items || []) completeMessage(item, turnId);
       publish(session, 'turn_completed', {
         turnId,
@@ -242,6 +295,7 @@ export function createCodexAdapter(session, sendLine, publish) {
       for (const [requestId, pending] of session.pendingApprovals) {
         if (pending.nativeId === message.params?.requestId) {
           session.pendingApprovals.delete(requestId);
+          proposals.delete(pending.itemId);
           clearTimeout(pending.timer);
           publish(session, 'request_resolved', { requestId });
         }
@@ -258,33 +312,49 @@ export function createCodexAdapter(session, sendLine, publish) {
       request('initialize', {
         clientInfo: { name: 'ragflow-desktop-harness', version: '0.1.0' },
         capabilities: { experimentalApi: true, requiredHumanApproval: true },
-      }).catch((error) => publish(session, 'error', { error: error.message }));
+      }).catch(() => failSession(session, 'Could not initialize Codex. Check the installed version and sign-in.'));
     },
     handle,
     close() {
-      for (const pending of requests.values()) pending.reject(new Error('Harness stopped'));
+      proposals.clear();
+      for (const pending of requests.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error('Harness stopped'));
+      }
       requests.clear();
     },
     async selectModel(model) {
       selectedModel = model;
+      publish(session, 'models', {...session.models, currentModel, requestedModel:model !== currentModel ? model : undefined});
     },
+    refreshModels: listModels,
     async input(value) {
       if (!ready || !threadId) throw new Error('Codex session is not ready');
       if (activeTurnId || starting) throw new Error('Turn already active');
       const input = [textInput(value)];
       starting = true;
+      const requestedModel = selectedModel;
       try {
-        const result = await request('turn/start', { threadId, input, model:selectedModel });
+        const result = await request('turn/start', { threadId, input, model:requestedModel });
+        if (requestedModel && requestedModel !== currentModel) {
+          currentModel = requestedModel;
+          publish(session, 'models', {...session.models, currentModel, requestedModel:undefined});
+        }
         if (starting && !activeTurnId) {
           activeTurnId = result.turn.id;
           if (cancelPending) interrupt();
         }
+      } catch (error) {
+        selectedModel = currentModel;
+        publish(session, 'models', {...session.models, currentModel, requestedModel:undefined});
+        throw error;
       } finally {
         starting = false;
         cancelPending = false;
       }
     },
     cancel() {
+      proposals.clear();
       return initialized && threadId && interrupt();
     },
   };

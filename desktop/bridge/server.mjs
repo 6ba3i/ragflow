@@ -221,7 +221,10 @@ function publish(session, type, data = {}) {
   if (session.stopping && !['terminal', 'error', 'history_changed'].includes(type)) return;
   if (type === 'models') {
     const choices = data.choices.filter(item => typeof item.value === 'string' && item.value.length && typeof item.label === 'string');
-    data = session.models = {choices,currentModel: typeof data.currentModel === 'string' ? data.currentModel : ''};
+    data = session.models = {
+      choices, currentModel: typeof data.currentModel === 'string' ? data.currentModel : '',
+      requestedModel: data.requestedModel, error: data.error,
+    };
   }
   if (type === 'ready') {
     clearTimeout(session.startTimer);
@@ -536,8 +539,8 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
   }
   function launch(resumeId) {
     if (provider === 'claude') session.adapter = createClaudeAdapter(session, sendLine, publish, failSession, resumeId);
-    else if (provider === 'codex') session.adapter = createCodexAdapter(session, sendLine, publish);
-    else session.adapter = createAcpAdapter(session, sendLine, publish, provider);
+    else if (provider === 'codex') session.adapter = createCodexAdapter(session, sendLine, publish, failSession);
+    else session.adapter = createAcpAdapter(session, sendLine, publish, provider, failSession);
     session.child = spawn(command.executable, command.args.concat(session.adapter.args ?? []), {
       cwd: session.root,
       env,
@@ -807,17 +810,22 @@ async function handle(req, res) {
     });
   }
   if (req.method === 'POST' && parts[3] === 'model') {
-    const { model } = await readBody(req);
+    const { model, refresh } = await readBody(req);
     if (!session.ready || session.finished || session.stopping || session.turn || session.selecting) {
       return json(res,409,{error:'Wait until the session is idle'});
     }
-    if (!session.models?.choices.some(option=>option.value===model)) return json(res,400,{error:'Model unavailable for this session'});
+    if (refresh === true) {
+      if (!session.adapter.refreshModels) return json(res,400,{error:'Discovery unavailable'});
+    } else if (!session.models?.choices.some(option=>option.value===model)) return json(res,400,{error:'Model unavailable for this session'});
     session.selecting = true;
     const timeout = setTimeout(()=>failSession(session,'Model selection timed out'), LIMITS.startMs);
     try {
-      await session.adapter.selectModel(model);
+      if (refresh === true) await session.adapter.refreshModels();
+      else await session.adapter.selectModel(model);
       if (session.stopping || session.finished) throw new Error('Session ended');
-      if (session.models.currentModel !== model) publish(session,'models',{...session.models,currentModel:model});
+      if (refresh !== true && session.models.currentModel !== model && session.models.requestedModel !== model) {
+        publish(session,'models',{...session.models,currentModel:model});
+      }
       return json(res,200,session.models);
     } catch {
       return json(res,409,{error:'The harness did not confirm this model. Check the current selection.'});

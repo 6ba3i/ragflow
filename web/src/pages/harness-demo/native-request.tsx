@@ -17,6 +17,10 @@ export type NativeRequestEvent = {
     networkApprovalContext?: unknown;
     grantRoot?: string;
     itemId?: string;
+    changes?: unknown;
+    locations?: unknown;
+    content?: unknown;
+    reviewIncomplete?: boolean;
   };
   questions?: {
     id: string;
@@ -82,7 +86,8 @@ export function NativeRequest({
     }
     void send({ answers: Object.fromEntries(answers) });
   }
-  const { options, availableDecisions, ...details } = params ?? {};
+  const { options, availableDecisions, reviewIncomplete, ...details } =
+    params ?? {};
   return (
     <div className="tool-card space-y-2 break-words">
       {questions ? (
@@ -141,6 +146,12 @@ export function NativeRequest({
                 ? 'Allow file changes?'
                 : 'Review requested action'}
           </strong>
+          {reviewIncomplete && (
+            <p role="alert">
+              Complete proposed changes are unavailable. Decline and review this
+              action in the native harness.
+            </p>
+          )}
           {Object.entries(details).map(
             ([name, value]) =>
               value != null && (
@@ -159,7 +170,7 @@ export function NativeRequest({
               <Button
                 key={optionId}
                 type="button"
-                disabled={busy}
+                disabled={busy || (reviewIncomplete && kind === 'allow_once')}
                 onClick={() => void send({ decision: { optionId } })}
               >
                 {kind === 'allow_once' ? 'Allow once' : 'Reject once'} · {name}
@@ -169,7 +180,7 @@ export function NativeRequest({
               <Button
                 key={decision}
                 type="button"
-                disabled={busy}
+                disabled={busy || (reviewIncomplete && decision === 'accept')}
                 onClick={() => void send({ decision })}
               >
                 {decision === 'accept' &&

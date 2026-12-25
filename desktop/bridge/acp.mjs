@@ -11,11 +11,12 @@ function textPrompt(value, provider) {
   throw new Error(`${provider} input must contain text`);
 }
 
-export function createAcpAdapter(session, sendLine, publish, provider = session.provider) {
+export function createAcpAdapter(session, sendLine, publish, provider = session.provider, failSession) {
   let nextId = 1;
   let initialized = false;
   let sessionId = null;
   let active = null;
+  let messageId;
   const requests = new Map();
   let modelOption;
   function updateModels({ configOptions, models }) {
@@ -39,8 +40,17 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
 
   function permissionRequest(id, params) {
     const requestId = randomUUID();
+    const tool = params.toolCall ?? {};
+    const evidence = { locations:tool.locations, content:tool.content };
+    const bounded = Buffer.byteLength(JSON.stringify(evidence)) <= 64 * 1024;
+    const fileChange = ['edit', 'delete', 'move'].includes(tool.kind);
+    const reviewIncomplete = fileChange && (!bounded || !Array.isArray(tool.content) || !tool.content.length ||
+      !tool.content.every(item => item.type === 'diff' &&
+        typeof item.path === 'string' && item.path &&
+        (typeof item.oldText === 'string' || typeof item.newText === 'string')));
     const options = (params.options || []).filter(({ kind, optionId }) =>
-      ['allow_once', 'reject_once'].includes(kind) && typeof optionId === 'string');
+      ['allow_once', 'reject_once'].includes(kind) && typeof optionId === 'string' &&
+      (!reviewIncomplete || kind !== 'allow_once'));
     session.pendingApprovals.set(requestId, {
       generation: session.generation,
       kind: 'approval',
@@ -55,7 +65,10 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
     publish(session, 'approval_request', {
       requestId,
       nativeMethod: 'session/request_permission',
-      params: { tool: params.toolCall?.title, kind: params.toolCall?.kind, options },
+      params: {
+        tool:tool.title, kind:tool.kind, options,
+        ...(bounded && evidence), reviewIncomplete,
+      },
     });
   }
 
@@ -65,7 +78,16 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       ? 'session/resume' : capabilities?.loadSession ? 'session/load' : null;
     let result;
     if (method && session.resumeId) {
-      result = await request(method, { ...options, sessionId: session.resumeId }).catch(() => null);
+      try {
+        result = await request(method, { ...options, sessionId: session.resumeId });
+        if (!result || (result.sessionId && result.sessionId !== session.resumeId)) {
+          throw new Error('The harness returned a different session. The saved session was preserved.');
+        }
+      } catch (error) {
+        const missing = error.message === 'Session not found' ||
+          error.message === `Session not found: ${session.resumeId}`;
+        if (error.code !== -32601 && !missing) throw error;
+      }
     }
     const resumed = Boolean(result && (!result.sessionId || result.sessionId === session.resumeId));
     if (!resumed) result = await request('session/new', options);
@@ -87,17 +109,16 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       requests.delete(message.id);
       if (message.error) {
         const error = safeError(message.error.message);
-        if (!['session/load', 'session/resume'].includes(pending.method)) publish(session, 'provider_error', { error });
-        pending.reject(new Error(error.message));
+        if (!['initialize', 'session/new', 'session/load', 'session/resume'].includes(pending.method)) publish(session, 'provider_error', { error });
+        pending.reject(Object.assign(new Error(error.message), {code:message.error.code}));
       } else {
         pending.resolve(message.result);
       }
       if (pending.method === 'initialize' && !message.error) {
         initialized = true;
         sendLine(session, { jsonrpc: '2.0', method: 'initialized', params: {} });
-        startSession(message.result.agentCapabilities).catch(() => {
-          publish(session, 'error', { error: 'Could not open the harness session.' });
-        });
+        startSession(message.result.agentCapabilities).catch(() =>
+          failSession(session, `Could not open ${provider}. Check sign-in and session access, then reopen this chat. The saved session was preserved.`));
       }
       return true;
     }
@@ -116,10 +137,15 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
         return true;
       } else if (kind === 'agent_message_chunk') {
         const content = update.content || {};
-        if (content.type === 'text') publish(session, 'assistant_delta', { text: content.text || '', turnId: active });
+        if (content.type === 'text') {
+          messageId ??= randomUUID();
+          publish(session, 'assistant_delta', { text: content.text || '', turnId: active, itemId:messageId });
+        }
       } else if (kind === 'tool_call') {
+        messageId = undefined;
         publish(session, 'tool_started', { itemId: update.toolCallId, turnId: active, tool: update.title || update.kind || 'tool', status: update.status || 'running' });
       } else if (kind === 'tool_call_update') {
+        messageId = undefined;
         publish(session, 'tool_update', { itemId: update.toolCallId, turnId: active, status: update.status || 'running' });
       } else if (kind === 'plan') {
         publish(session, 'progress', { title: update.title || 'plan update' });
@@ -139,7 +165,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
         protocolVersion: 1,
         clientCapabilities: {},
         clientInfo: { name: 'ragflow-desktop-harness', version: '0.1.0' },
-      }).catch(() => {});
+      }).catch(() => failSession(session, `Could not initialize ${provider}. Check the installed version and sign-in.`));
     },
     handle,
     close() {
@@ -161,6 +187,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       const prompt = textPrompt(value, provider);
       const turnId = String(nextId);
       active = turnId;
+      messageId = undefined;
       publish(session, 'turn_started', { turnId });
       try {
         const result = await request('session/prompt', { sessionId, prompt });
@@ -170,6 +197,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
         throw error;
       } finally {
         active = null;
+        messageId = undefined;
       }
     },
     cancel() {

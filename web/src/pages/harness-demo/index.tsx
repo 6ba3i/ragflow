@@ -44,6 +44,8 @@ type Provider = {
 type Models = {
   choices: { value: string; label: string }[];
   currentModel: string;
+  requestedModel?: string;
+  error?: string;
 };
 type BridgeEvent = NativeRequestEvent & {
   id: string;
@@ -615,14 +617,17 @@ export default function HarnessDemo() {
         if (!event.sequence || event.sequence <= cursor.current) continue;
         cursor.current = event.sequence;
         if (event.type === 'models') {
-          const { choices, currentModel } = event as BridgeEvent & Models;
+          const { choices, currentModel, requestedModel, error } =
+            event as BridgeEvent & Models;
+          const counts = new Map<string, number>();
+          for (const { label } of choices)
+            counts.set(label, (counts.get(label) ?? 0) + 1);
           setModels({
             currentModel,
+            requestedModel,
+            error,
             choices: choices.map((option) =>
-              choices.some(
-                (other) =>
-                  other.value !== option.value && other.label === option.label,
-              )
+              (counts.get(option.label) ?? 0) > 1
                 ? { ...option, label: `${option.label} (${option.value})` }
                 : option,
             ),
@@ -648,14 +653,22 @@ export default function HarnessDemo() {
     }
   }
 
-  async function selectModel(model: string) {
-    if (!ready || working || model === models?.currentModel) return;
+  async function selectModel(model?: string) {
+    if (
+      !ready ||
+      working ||
+      (model !== undefined &&
+        model === (models?.requestedModel ?? models?.currentModel))
+    )
+      return;
     setSelecting(true);
     setError('');
     try {
       await bridgeRequest<Models>(`/v1/sessions/${sessionId}/model`, {
         method: 'POST',
-        body: JSON.stringify({ model }),
+        body: JSON.stringify(
+          model === undefined ? { refresh: true } : { model },
+        ),
       });
     } catch (cause) {
       setError(
@@ -1083,7 +1096,10 @@ export default function HarnessDemo() {
                                   sessionId ? (models?.choices ?? []) : []
                                 }
                                 value={
-                                  sessionId ? models?.currentModel : undefined
+                                  sessionId
+                                    ? (models?.requestedModel ??
+                                      models?.currentModel)
+                                    : undefined
                                 }
                                 placeholder={
                                   !sessionId
@@ -1100,6 +1116,9 @@ export default function HarnessDemo() {
                                 }
                                 onChange={(model) => void selectModel(model)}
                               />
+                              {sessionId && models?.requestedModel && (
+                                <span role="status">Pending next turn</span>
+                              )}
                             </div>
                             <div>
                               <button
@@ -1120,6 +1139,18 @@ export default function HarnessDemo() {
                           </div>
                         </div>
                         {streamError && <div role="status">{streamError}</div>}
+                        {sessionId && models?.error && (
+                          <div className="info-note" role="alert">
+                            {models.error}{' '}
+                            <button
+                              className="btn ghost sm"
+                              disabled={!ready || working}
+                              onClick={() => void selectModel()}
+                            >
+                              Retry
+                            </button>
+                          </div>
+                        )}
                         {unsaved && (
                           <div className="info-note" role="alert">
                             {unsaved} Copy any unsaved text before leaving this
