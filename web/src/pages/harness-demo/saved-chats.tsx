@@ -14,7 +14,13 @@ export type Entry = {
 export type Chat = {
   provider: ProviderName;
   sessionId?: string;
-  messages: { id: string; role: string; text: string; status?: string }[];
+  messages: {
+    id: string;
+    role: string;
+    text: string;
+    status?: string;
+    decisions?: { status: string; outcome?: string }[];
+  }[];
 };
 
 export default function CopyTranscript({

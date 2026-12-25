@@ -133,7 +133,24 @@ export function createChatStore(home) {
     let revision = 0;
     let committed = 0;
     let limitError;
+    const actions = new Map();
     return (event, turnId) => {
+      // Keep outcomes only. Never store native arguments, questions or reusable decisions.
+      if (event.type === 'request_resolved' && event.kind === 'approval' && turnId) {
+        const user = messages.findLast(row => row.turnId === turnId && row.role === 'user');
+        if (!user || user.decisions?.length >= 32) return;
+        const decision = { status: event.status };
+        (user.decisions ??= []).push(decision);
+        if (event.status === 'approved' && event.itemId) actions.set(event.itemId, decision);
+        revision++;
+      }
+      if (event.type === 'tool_update' && actions.has(event.itemId) &&
+          ['completed', 'failed', 'declined', 'cancelled'].includes(event.status)) {
+        actions.get(event.itemId).outcome = event.status;
+        actions.delete(event.itemId);
+        revision++;
+      }
+      if (event.type === 'turn_completed') actions.clear();
       const modelChanged = event.type === 'models' && session.ready && session.savedModel &&
         !session.context && !turnId && messages.length > 0;
       if (modelChanged || event.type === 'turn_completed' || event.type === 'terminal') {

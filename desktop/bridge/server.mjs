@@ -228,6 +228,36 @@ async function readBody(req, limit = LIMITS.bodyBytes) {
   return JSON.parse(text);
 }
 
+// Local and delegated decisions share one synchronous claim on the native request.
+function respondToRequest(session, kind, body) {
+  const { requestId, decision, answers } = body;
+  const pending = session.pendingApprovals.get(requestId);
+  if (!pending || pending.kind !== kind || pending.generation !== session.generation ||
+      pending.turn !== session.turn || pending.event.expiresAt <= Date.now() ||
+      session.finished || session.failing || session.stopping || session.cancelTimer) {
+    throw Object.assign(new Error('Request expired or already answered'), { status: 409 });
+  }
+  let status = 'answered';
+  if (kind === 'user_input') {
+    if (!answers || typeof answers !== 'object' || Array.isArray(answers)) {
+      throw new Error('Answers must be keyed by question ID');
+    }
+  } else {
+    const { options, availableDecisions, reviewIncomplete } = pending.event.params;
+    const option = options?.find(item => item.optionId === decision?.optionId);
+    if (!option && decision !== 'cancel' && !availableDecisions?.includes(decision)) {
+      throw new Error('Unsupported approval choice');
+    }
+    status = option?.kind === 'allow_once' || decision === 'accept' ? 'approved'
+      : decision === 'cancel' ? 'cancelled' : 'declined';
+    if (reviewIncomplete && status === 'approved') throw new Error('Incomplete proposal');
+  }
+  pending.respond(kind === 'approval' ? decision : answers);
+  clearTimeout(pending.timer);
+  session.pendingApprovals.delete(requestId);
+  publish(session, 'request_resolved', { requestId, status, itemId: pending.event.itemId, kind });
+}
+
 function publish(session, type, data = {}) {
   const managedTurn = session.turn;
   if (session.finished && type !== 'terminal') return;
@@ -269,16 +299,19 @@ function publish(session, type, data = {}) {
   }
   if (type === 'approval_request' || type === 'user_input_request') {
     const pending = session.pendingApprovals.get(data.requestId);
-    if (session.cancelTimer) {
+    if (!pending) return;
+    if (session.cancelTimer || session.pendingApprovals.size > 32) {
       session.pendingApprovals.delete(data.requestId);
       pending.deny();
       return;
     }
+    pending.turn = managedTurn;
+    data.expiresAt = Date.now() + LIMITS.approvalMs;
     pending.timer = setTimeout(() => {
       if (session.pendingApprovals.get(data.requestId) !== pending) return;
       session.pendingApprovals.delete(data.requestId);
       try { pending.deny(); } catch { failSession(session, 'Could not expire the pending request'); }
-      publish(session, 'request_resolved', { requestId: data.requestId, status: 'expired' });
+      publish(session, 'request_resolved', { requestId: data.requestId, kind: pending.kind, status: 'expired' });
     }, LIMITS.approvalMs);
     pending.timer.unref();
   }
@@ -291,6 +324,9 @@ function publish(session, type, data = {}) {
     generation: session.generation,
     ...data,
   };
+  if (type === 'approval_request' || type === 'user_input_request') {
+    session.pendingApprovals.get(event.requestId).event = event;
+  }
   const encoded = JSON.stringify(event);
   const bytes = Buffer.byteLength(encoded);
   if (bytes > LIMITS.frameBytes) {
@@ -916,22 +952,10 @@ async function handle(req, res) {
   if (req.method === 'POST' && ['approval', 'user-input'].includes(parts[3])) {
     try {
       const body = await readBody(req);
-      const pending = session.pendingApprovals.get(body.requestId);
-      const kind = parts[3] === 'approval' ? 'approval' : 'user_input';
-      if (!pending || pending.kind !== kind || pending.generation !== session.generation ||
-          session.finished || session.failing || session.stopping || session.cancelTimer) {
-        return json(res, 409, { error: 'Request expired or already answered' });
-      }
-      if (kind === 'user_input' && (!body.answers || typeof body.answers !== 'object' || Array.isArray(body.answers))) {
-        return json(res, 400, { error: 'Answers must be keyed by question ID' });
-      }
-      pending.respond(kind === 'approval' ? body.decision : body.answers);
-      clearTimeout(pending.timer);
-      session.pendingApprovals.delete(body.requestId);
-      publish(session, 'request_resolved', { requestId: body.requestId, status: 'answered' });
+      respondToRequest(session, parts[3] === 'approval' ? 'approval' : 'user_input', body);
       return noContent(res);
     } catch (error) {
-      return json(res, 400, { error: error.message });
+      return json(res, error.status ?? 400, { error: error.message });
     }
   }
   if (req.method === 'DELETE' && parts.length === 3) {

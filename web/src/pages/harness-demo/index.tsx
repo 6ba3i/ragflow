@@ -66,6 +66,7 @@ type BridgeEvent = NativeRequestEvent & {
   reason?: string;
   itemId?: string;
   status?: string;
+  decisions?: { status: string; outcome?: string }[];
   title?: string;
   tool?: string;
   context?: 'all' | 'recent';
@@ -140,7 +141,13 @@ function appendEvent(events: BridgeEvent[], event: BridgeEvent) {
     return events;
   if (event.type === 'request_resolved') {
     return events.map((row) =>
-      row.requestId === event.requestId ? event : row,
+      row.requestId === event.requestId
+        ? {
+            ...event,
+            tool: row.params?.tool || row.nativeMethod || 'Request',
+            status: event.status || 'resolved',
+          }
+        : row,
     );
   }
   if (['cancel_requested', 'turn_completed', 'terminal'].includes(event.type)) {
@@ -276,6 +283,12 @@ const ChatRow = memo(function ChatRow({
       <div className="bubble-user">
         {eventText(event)}
         {event.status && <div>Incomplete turn · {event.status}</div>}
+        {event.decisions?.map(({ status, outcome }, i) => (
+          <div key={i}>
+            Permission · {status}
+            {outcome && ' · Tool ' + outcome}
+          </div>
+        ))}
       </div>
     </div>
   ) : event.error ? (
@@ -668,8 +681,9 @@ export default function HarnessDemo() {
             );
           }
           setEvents(
-            chat.messages.map(({ id, role, text, status }) => ({
+            chat.messages.map(({ id, role, text, status, decisions }) => ({
               id,
+              decisions,
               text,
               status,
               type: role === 'user' ? 'user_message' : 'assistant_message',
