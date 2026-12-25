@@ -17,7 +17,7 @@ type codexProposal struct {
 }
 
 type codexAgent struct {
-	parent, parentTool, turn, name string
+	parent, parentTool, turn string
 }
 
 type codex struct {
@@ -267,11 +267,10 @@ func (a *codex) handle(message map[string]any) {
 	a.mu.Unlock()
 	isAgent = isAgent && threadID != thread
 	turn := text(params["turnId"])
-	if turn == "" {
+	if isAgent {
+		turn = agent.turn
+	} else if turn == "" {
 		turn = active
-		if isAgent {
-			turn = agent.turn
-		}
 	}
 	switch method {
 	case "item/agentMessage/delta":
@@ -310,10 +309,6 @@ func (a *codex) handle(message map[string]any) {
 		}
 		a.mu.Unlock()
 		if kind == "collabAgentToolCall" {
-			status := "running"
-			if method == "item/completed" {
-				status = codexAgentCallStatus(text(item["status"]))
-			}
 			states := object(item["agentsStates"])
 			for _, value := range array(item["receiverThreadIds"]) {
 				id := text(value)
@@ -321,23 +316,22 @@ func (a *codex) handle(message map[string]any) {
 					continue
 				}
 				state := object(states[id])
-				childStatus := status
-				if text(state["status"]) != "" {
-					childStatus = codexAgentStatus(text(state["status"]))
+				fields := Event{"agentId": id, "turnId": turn}
+				if item["tool"] == "spawnAgent" {
+					fields["parentToolId"] = itemID
+					if isAgent {
+						fields["parentAgentId"] = threadID
+					}
 				}
-				fields := Event{"agentId": id, "parentToolId": itemID, "status": childStatus, "turnId": turn}
-				if threadID != thread {
-					fields["parentAgentId"] = threadID
-				}
-				if role := text(item["tool"]); role != "" {
-					fields["name"] = role
-				}
-				if message := text(state["message"]); message != "" && len(message) <= 500 {
-					fields["activity"] = message
+				if status := text(state["status"]); status != "" {
+					fields["status"] = codexAgentStatus(status)
+					if status == "completed" {
+						fields["output"] = clipped(text(state["message"]), 4096)
+					}
 				}
 				a.mu.Lock()
 				if len(a.agents) < 64 || a.agents[id].turn != "" {
-					a.agents[id] = codexAgent{parent: threadID, parentTool: itemID, turn: turn, name: text(fields["name"])}
+					a.agents[id] = codexAgent{parent: threadID, parentTool: itemID, turn: turn}
 				}
 				a.mu.Unlock()
 				emit(a.c, "agent_update", fields)
@@ -345,7 +339,7 @@ func (a *codex) handle(message map[string]any) {
 		}
 		if kind == "subAgentActivity" {
 			id := text(item["agentThreadId"])
-			if id != "" {
+			if id != "" && len(id) <= 1024 {
 				name := filepath.Base(text(item["agentPath"]))
 				status := "running"
 				switch text(item["kind"]) {
@@ -360,14 +354,16 @@ func (a *codex) handle(message map[string]any) {
 				}
 				a.mu.Lock()
 				if len(a.agents) < 64 || a.agents[id].turn != "" {
-					a.agents[id] = codexAgent{parent: threadID, parentTool: itemID, turn: turn, name: name}
+					a.agents[id] = codexAgent{parent: threadID, parentTool: itemID, turn: turn}
 				}
 				a.mu.Unlock()
 				emit(a.c, "agent_update", fields)
 			}
 		}
 		if method == "item/completed" {
-			if !isAgent {
+			if isAgent {
+				a.childMessage(threadID, turn, item)
+			} else {
 				a.complete(item, turn)
 			}
 		}
@@ -426,7 +422,11 @@ func (a *codex) handle(message map[string]any) {
 		}
 	case "turn/completed":
 		if isAgent {
-			status := codexAgentTurnStatus(text(object(params["turn"])["status"]))
+			value := object(params["turn"])
+			for _, item := range array(value["items"]) {
+				a.childMessage(threadID, turn, object(item))
+			}
+			status := codexAgentStatus(text(value["status"]))
 			emit(a.c, "agent_update", Event{"agentId": threadID, "parentAgentId": agent.parent, "parentToolId": agent.parentTool,
 				"turnId": turn, "status": status, "activity": "Turn " + status})
 			return
@@ -485,16 +485,9 @@ func (a *codex) handle(message map[string]any) {
 	}
 }
 
-func codexAgentCallStatus(status string) string {
-	switch status {
-	case "completed":
-		return "completed"
-	case "failed":
-		return "failed"
-	case "interrupted":
-		return "interrupted"
-	default:
-		return "running"
+func (a *codex) childMessage(id, turn string, item Event) {
+	if item["type"] == "agentMessage" && text(item["text"]) != "" {
+		emit(a.c, "agent_update", Event{"agentId": id, "turnId": turn, "output": clipped(text(item["text"]), 4096)})
 	}
 }
 
@@ -508,25 +501,12 @@ func codexAgentStatus(status string) string {
 		return "interrupted"
 	case "completed":
 		return "completed"
-	case "errored":
+	case "errored", "failed":
 		return "failed"
 	case "shutdown":
 		return "cancelled"
 	case "notFound":
 		return "unknown"
-	default:
-		return "running"
-	}
-}
-
-func codexAgentTurnStatus(status string) string {
-	switch status {
-	case "completed":
-		return "completed"
-	case "failed":
-		return "failed"
-	case "interrupted":
-		return "interrupted"
 	default:
 		return "running"
 	}

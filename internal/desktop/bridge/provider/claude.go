@@ -568,6 +568,9 @@ func (c *claudeClient) handle(message Event) {
 				textParts.WriteString(text(block["text"]))
 			}
 		}
+		if kind == "assistant" && parentAgentID != "" && !claudeTruthy(message["error"]) && textParts.Len() > 0 {
+			publish("agent_update", Event{"agentId": parentAgentID, "turnId": turn, "output": clipped(textParts.String(), 4096)})
+		}
 		if kind == "assistant" && !claudeTruthy(message["parent_tool_use_id"]) && !claudeTruthy(message["error"]) &&
 			!c.streamed[text(body["id"])] && textParts.Len() > 0 {
 			c.hasText = true

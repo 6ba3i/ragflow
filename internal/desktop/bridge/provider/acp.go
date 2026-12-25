@@ -343,10 +343,12 @@ func (a *acp) handle(message map[string]any) {
 		a.mu.Unlock()
 		emit(a.c, "assistant_delta", Event{"text": text(content["text"]), "turnId": active, "itemId": id})
 	case "tool_call", "tool_call_update":
-		a.mu.Lock()
-		a.message = ""
-		a.mu.Unlock()
-		a.remember(update)
+		if !isChild {
+			a.mu.Lock()
+			a.message = ""
+			a.mu.Unlock()
+			a.remember(update)
+		}
 		event := "tool_update"
 		if kind == "tool_call" {
 			event = "tool_started"
