@@ -201,12 +201,12 @@ function safeSession(sessionId, device, res) {
   return session;
 }
 
-async function readBody(req) {
+async function readBody(req, limit = LIMITS.bodyBytes) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > LIMITS.bodyBytes) throw new Error('request body too large');
+    if (size > limit) throw Object.assign(new Error('Request body too large'), { status: 413 });
     chunks.push(chunk);
   }
   if (req.device && !devices.has(req.device.id)) throw new Error('Access expired');
@@ -333,6 +333,7 @@ function terminateProcess(session, signal) {
 async function finishSession(session, reason, code = null, signal = null) {
   if (session.finished || session.finalizing) return;
   session.finalizing = true;
+  session.contextController?.abort();
   session.stopping = true;
   session.ready = false;
   if (session.cancelTimer) clearTimeout(session.cancelTimer);
@@ -511,6 +512,7 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
     session.record = chats.recorder(session, chat);
   }
   if (scoped) {
+    session.contextController = new AbortController();
     session.dispatch = createScopedMcp({memoryIds,datasetIds}, {
       readMemory: memory.get, searchMemory: memory.search, searchKnowledge,
     });
@@ -593,6 +595,7 @@ function cancelSession(session) {
 function stopSession(session) {
   if (session.finished || session.stopping) return;
   session.stopping = true;
+  session.contextController?.abort();
   session.ready = false;
   clearTimeout(session.orphanTimer);
   terminateProcess(session, 'SIGTERM');
@@ -619,7 +622,12 @@ async function handle(req, res) {
     const active = () => !session.finished && !session.stopping && session.owner.expires > Date.now()
       && devices.has(session.owner.id) && sessions.has(session.id);
     if (!active()) return rejectBoundary(res);
-    const reply = await session.dispatch(message);
+    const caller = new AbortController();
+    res.once('close', () => caller.abort());
+    const signal = AbortSignal.any([session.contextController.signal, caller.signal]);
+    if (res.destroyed) return;
+    const reply = await session.dispatch(message, signal);
+    if (res.destroyed) return;
     if (!active()) return rejectBoundary(res);
     return json(res, 200, reply);
   }
@@ -717,7 +725,8 @@ async function handle(req, res) {
         if (parts[2] === 'history') return json(res, 200, { versions: await memory.history(page) });
         if (parts[2] === 'search') return json(res, 200, { results: await memory.search(url.searchParams.get('q')) });
       }
-      if (req.method === 'PUT' && parts.length === 2) return json(res, 200, await memory.save(await readBody(req)));
+      // A raw 1 MiB page can expand sixfold in a JSON string.
+      if (req.method === 'PUT' && parts.length === 2) return json(res, 200, await memory.save(await readBody(req, 6 * LIMITS.bodyBytes + 4096)));
       if (req.method === 'POST' && parts[2] === 'restore') return json(res, 200, await memory.restore(await readBody(req)));
       return json(res, 404, { error: 'Unknown memory action' });
     } catch (error) {

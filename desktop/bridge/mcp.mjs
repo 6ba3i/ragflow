@@ -2,6 +2,8 @@ import { fileURLToPath } from 'node:url';
 import process from 'node:process';
 
 const MAX_BYTES = 1024 * 1024;
+// The tool wraps JSON in a text field and the transport encodes it once more.
+const MAX_REPLY_BYTES = 7 * MAX_BYTES + 8192;
 const textResult = (value) => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
 
 export function createScopedMcp({ memoryIds = [], datasetIds = [] }, { readMemory, searchMemory, searchKnowledge }) {
@@ -33,10 +35,11 @@ export function createScopedMcp({ memoryIds = [], datasetIds = [] }, { readMemor
     annotations,
   });
 
-  async function call(name, args) {
+  async function call(name, args, signal) {
     if (!tools.some((tool) => tool.name === name) || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('invalid MCP tool call');
     const key = name === 'ragflow_memory_read' ? 'id' : 'query';
-    if (Object.keys(args).length !== 1 || typeof args[key] !== 'string' || !args[key].trim() || args[key].length > 2000) throw new Error('invalid MCP arguments');
+    const maxLength = name === 'ragflow_memory_search' ? 512 : 2000;
+    if (Object.keys(args).length !== 1 || typeof args[key] !== 'string' || !args[key].trim() || args[key].length > maxLength) throw new Error('invalid MCP arguments');
     let result;
     if (name === 'ragflow_memory_read') {
       if (!pages.has(args.id)) throw new Error('Memory page is outside this session scope');
@@ -44,14 +47,14 @@ export function createScopedMcp({ memoryIds = [], datasetIds = [] }, { readMemor
     } else if (name === 'ragflow_memory_search') {
       result = await searchMemory(args.query, [...pages]);
     } else {
-      result = await searchKnowledge(args.query, [...datasets]);
+      result = await searchKnowledge(args.query, [...datasets], signal);
     }
     const response = textResult(result);
-    if (Buffer.byteLength(JSON.stringify(response)) > MAX_BYTES) throw new Error('MCP result exceeds the response limit');
+    if (Buffer.byteLength(JSON.stringify(response)) > MAX_REPLY_BYTES - 4096) throw new Error('MCP result exceeds the response limit');
     return response;
   }
 
-  return async (message) => {
+  return async (message, signal) => {
     if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string') return { jsonrpc: '2.0', id: message?.id ?? null, error: { code: -32600, message: 'Invalid Request' } };
     if (message.id === undefined) return null;
     const response = { jsonrpc: '2.0', id: message.id };
@@ -61,17 +64,17 @@ export function createScopedMcp({ memoryIds = [], datasetIds = [] }, { readMemor
     } else if (message.method === 'ping') response.result = {};
     else if (message.method === 'tools/list') response.result = { tools };
     else if (message.method === 'tools/call') {
-      try { response.result = await call(message.params?.name, message.params?.arguments); }
+      try { response.result = await call(message.params?.name, message.params?.arguments, signal); }
       catch { response.result = { ...textResult({ error: 'Context unavailable, invalid arguments, or resource outside the approved session scope.' }), isError: true }; }
     } else response.error = { code: -32601, message: 'Method not found' };
     return response;
   };
 }
 
-export async function searchKnowledge(question, datasetIds) {
+export async function searchKnowledge(question, datasetIds, signal) {
   const port = Number(process.env.RAGFLOW_DESKTOP_API_PORT || 19380);
   const response = await fetch(`http://127.0.0.1:${port}/api/v1/retrieval`, {
-    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(25_000),
+    method: 'POST', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]),
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ dataset_ids: datasetIds, question, page_size: 5 }),
   });
@@ -85,12 +88,12 @@ export async function searchKnowledge(question, datasetIds) {
     }));
 }
 
-async function readResponse(response) {
+async function readResponse(response, limit = MAX_BYTES) {
   const chunks = [];
   let size = 0;
   for await (const part of response.body) {
     size += part.length;
-    if (size > MAX_BYTES) throw new Error('Context response exceeds the response limit');
+    if (size > limit) throw new Error('Context response exceeds the response limit');
     chunks.push(part);
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -130,7 +133,7 @@ async function stdio() {
       try {
         const response = await fetch(endpoint, { method: 'POST', headers: { authorization: `Bearer ${capability}`, 'content-type': 'application/json' }, body: JSON.stringify(message), redirect: 'error', signal: AbortSignal.timeout(30_000) });
         if (!response.ok) throw new Error('MCP endpoint unavailable');
-        result = await readResponse(response);
+        result = await readResponse(response, MAX_REPLY_BYTES);
       } catch { result = { jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'Session context unavailable' } }; }
       if (result) process.stdout.write(`${JSON.stringify(result)}\n`);
     }

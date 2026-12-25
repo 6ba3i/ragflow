@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -37,7 +38,7 @@ type SearchResult = {
   snippet: string;
   line: number;
 };
-type Document = Page & { content: string };
+type Document = Page & { content: string; warning?: string };
 type Version = Page & { savedAt: string; source: string };
 type Draft = { saved: Document; content: string };
 type Props = {
@@ -75,7 +76,10 @@ export default function MemoryWorkspace({
   const [discardOpen, setDiscardOpen] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchResult[]>();
   const running = useRef(false);
+  const refreshed = useRef<number>();
   const attemptedPage = useRef('');
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
   const current = drafts[active];
   const dirty =
     !!current &&
@@ -106,12 +110,45 @@ export default function MemoryWorkspace({
   const refreshPages = useCallback(async () => {
     const result = await request<{ pages: Page[] }>('/v1/memory/pages');
     setPages(result.pages);
+    const revisions = new Map(
+      result.pages.map((page) => [page.path, page.revision]),
+    );
+    for (const [name, draft] of Object.entries(draftsRef.current)) {
+      if (
+        draft.content !== draft.saved.content ||
+        !draft.saved.exists ||
+        revisions.get(name) === draft.saved.revision
+      )
+        continue;
+      const document = await request<Document>(
+        `/v1/memory?page=${encodeURIComponent(name)}`,
+      );
+      setDrafts((previous) => {
+        const latest = previous[name];
+        if (
+          !latest ||
+          latest.content !== latest.saved.content ||
+          latest.saved.revision !== draft.saved.revision
+        )
+          return previous;
+        return {
+          ...previous,
+          [name]: { saved: document, content: document.content },
+        };
+      });
+    }
   }, [request]);
 
   useEffect(() => {
-    if (!connected) attemptedPage.current = '';
-    if (connected) void run(refreshPages);
-  }, [connected, run, refreshPages, refresh]);
+    if (!connected) {
+      attemptedPage.current = '';
+      refreshed.current = undefined;
+      return;
+    }
+    if (busy || running.current || refreshed.current === refresh) return;
+    refreshed.current = refresh;
+    void run(refreshPages);
+  }, [connected, busy, run, refreshPages, refresh]);
 
   useEffect(() => {
     if (
@@ -216,7 +253,7 @@ export default function MemoryWorkspace({
         ...previous,
         [active]: { saved, content: saved.content },
       }));
-      setNotice('Saved.');
+      setNotice(saved.warning ?? 'Saved.');
       await refreshPages();
       if (showHistory) {
         const result = await request<{ versions: Version[] }>(
@@ -299,7 +336,9 @@ export default function MemoryWorkspace({
         [active]: { saved, content: saved.content },
       }));
       setRestoreRevision('');
-      setNotice('Restored. The previous file remains in history.');
+      setNotice(
+        saved.warning ?? 'Restored. The previous file remains in history.',
+      );
       await refreshPages();
       const result = await request<{ versions: Version[] }>(
         `/v1/memory/history${pageQuery}`,
@@ -308,18 +347,22 @@ export default function MemoryWorkspace({
     });
   }
 
-  const allNames = [
-    ...new Set([
-      ...pages.map((page) => page.path),
-      ...Object.keys(drafts),
-      active,
-    ]),
-  ];
-  const filteredNames = allNames.filter((name) =>
-    `${name}\n${drafts[name]?.content ?? ''}`
-      .toLowerCase()
-      .includes(query.toLowerCase()),
-  );
+  const filteredNames = useMemo(() => {
+    const allNames = [
+      ...new Set([
+        ...pages.map((page) => page.path),
+        ...Object.keys(drafts),
+        active,
+      ]),
+    ];
+    const filter = query.toLowerCase();
+    if (!filter) return allNames;
+    return allNames.filter(
+      (name) =>
+        name.toLowerCase().includes(filter) ||
+        drafts[name]?.content.toLowerCase().includes(filter),
+    );
+  }, [pages, drafts, active, query]);
 
   return (
     <section className="screen active memory-workspace">
