@@ -65,7 +65,7 @@
   margin: 8px 12px;
   padding: 10px;
   background: var(--bg-card);
-  color: var(--text-primary);
+  color: rgb(var(--text-primary));
   overflow-wrap: anywhere;
 }
 .harness-demo .memory-history {

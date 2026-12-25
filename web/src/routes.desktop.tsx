@@ -20,6 +20,7 @@ import { buildRouter, Routes, type LazyRouteConfig } from './routes-base';
 
 export { Routes };
 
+const harnessHome = import.meta.env.VITE_HARNESS_HOME !== 'false';
 const routeConfigOptions = [
   {
     path: '/document/:id',
@@ -30,31 +31,6 @@ const routeConfigOptions = [
     path: '/*',
     Component: () => import('@/pages/404'),
     layout: false,
-  },
-  {
-    path: Routes.HarnessDemo,
-    layout: false,
-    Component: () => import('@/pages/harness-demo'),
-  },
-  {
-    path: Routes.Root,
-    layout: false,
-    Component: () => import('@/layouts/root-layout'),
-    children: [
-      {
-        path: Routes.Root,
-        element: (
-          <Navigate
-            to={
-              import.meta.env.VITE_HARNESS_HOME === 'false'
-                ? Routes.Datasets
-                : Routes.HarnessDemo
-            }
-            replace
-          />
-        ),
-      },
-    ],
   },
   {
     path: Routes.Chat + '/:id',
@@ -100,8 +76,27 @@ const routeConfigOptions = [
   },
   {
     path: Routes.Root,
-    Component: () => import('@/layouts/root-layout'),
+    Component: !harnessHome
+      ? () => import('@/layouts/root-layout')
+      : () => import('@/pages/harness-demo'),
     children: [
+      ...(!harnessHome
+        ? [{ index: true, element: <Navigate to={Routes.Datasets} replace /> }]
+        : [
+            { index: true, element: null },
+            { path: Routes.HarnessDemo, element: null },
+            {
+              path: Routes.HarnessDemo + '/profile',
+              Component: () => import('@/pages/user-setting/profile'),
+            },
+            { path: Routes.HarnessDemo + '/memory', element: null },
+            { path: Routes.HarnessDemo + '/context', element: null },
+            { path: Routes.HarnessDemo + '/harnesses', element: null },
+            {
+              path: Routes.HarnessDemo + Routes.Preferences,
+              Component: () => import('@/pages/user-setting/preferences'),
+            },
+          ]),
       {
         Component: () => import('@/layouts/nav-group-layout'),
         children: [

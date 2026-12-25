@@ -30,7 +30,10 @@ import { Outlet } from 'react-router';
 import { AppSidebar } from './components/app-sidebar';
 import { SidebarCollapseProvider } from './components/app-sidebar/use-sidebar-collapse';
 
-export function RootLayoutContainer({ children }: React.PropsWithChildren) {
+export function RootLayoutContainer({
+  children,
+  sidebar = <AppSidebar />,
+}: React.PropsWithChildren<{ sidebar?: React.ReactNode }>) {
   const { containerRef } = useRootLayoutChrome();
 
   return (
@@ -50,7 +53,7 @@ export function RootLayoutContainer({ children }: React.PropsWithChildren) {
                         <RootLayoutBanner />
                       </div>
 
-                      <AppSidebar />
+                      {sidebar}
 
                       <main className="size-full min-w-0 min-h-0 overflow-hidden">
                         {children}

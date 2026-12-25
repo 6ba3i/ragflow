@@ -1,12 +1,4 @@
-import {
-  memo,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dayjs from 'dayjs';
 import CopyTranscript, {
   type Chat,
@@ -21,19 +13,15 @@ import {
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import MemoryWorkspace from './memory';
-import {
-  Bot,
-  Cable,
-  Cpu,
-  Database,
-  Layers3,
-  MessageSquare,
-} from 'lucide-react';
+import { Outlet, useLocation, useNavigate } from 'react-router';
+import { RootLayoutContainer } from '@/layouts/root-layout';
+import { DesktopSidebar, ProductWorkspace } from './workspace';
+import ChatRow, { type ChatRowEvent } from './chat-row';
+import ContextPicker from './context-picker';
 import { SelectWithSearch } from '@/components/originui/select-with-search';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Routes } from '@/routes-base';
-import { NativeRequest, type NativeRequestEvent } from './native-request';
 import { ApprovalDelegation, ApprovalInbox } from './approval-devices';
 import Changes from './changes';
 import './styles.css';
@@ -72,28 +60,20 @@ const recoveryHelp = {
     'The session was interrupted. Check for partial results before sending again.',
 };
 
-type BridgeEvent = NativeRequestEvent & {
+type BridgeEvent = ChatRowEvent & {
   recovery?: keyof typeof recoveryHelp;
   id: string;
   sequence?: number;
   submissionId?: string;
   turnId?: string;
-  type: string;
   provider?: string;
-  text?: string;
-  error?: string | { message?: string };
-  reason?: string;
   itemId?: string;
-  status?: string;
-  decisions?: { status: string; outcome?: string }[];
-  title?: string;
-  tool?: string;
   context?: 'all' | 'recent';
   resumeFailed?: boolean;
   resumed?: boolean;
 };
 
-type View = 'home' | 'harnesses' | 'memory' | 'mcp' | 'models';
+type View = 'home' | 'harnesses' | 'memory' | 'context';
 
 const bridgeUrl =
   import.meta.env.VITE_BRIDGE_URL ||
@@ -251,6 +231,8 @@ function appendEvent(events: BridgeEvent[], event: BridgeEvent) {
         ...previous,
         tool: event.tool || previous.tool,
         status: event.status ?? previous.status,
+        exitCode: event.exitCode ?? previous.exitCode,
+        durationMs: event.durationMs ?? previous.durationMs,
       };
       return updated;
     }
@@ -309,98 +291,26 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return payload as T;
 }
 
-function NavButton({
-  active,
-  icon,
-  label,
-  tail,
-  onClick,
-}: {
-  active: boolean;
-  icon: ReactNode;
-  label: string;
-  tail?: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      className={`nav-item ${active ? 'active' : ''}`}
-      onClick={onClick}
-      aria-label={label}
-      aria-current={active ? 'page' : undefined}
-      title={label}
-    >
-      {icon}
-      <span>{label}</span>
-      {tail && <span className="nav-tail">{tail}</span>}
-    </button>
-  );
-}
-
-const ChatRow = memo(function ChatRow({
-  event,
-  selectedProvider,
-  respond,
-}: {
-  event: BridgeEvent;
-  selectedProvider: ProviderName;
-  respond: (path: string, body: object) => Promise<void>;
-}) {
-  return event.type === 'approval_request' ||
-    event.type === 'user_input_request' ? (
-    <NativeRequest event={event} respond={respond} />
-  ) : event.type === 'assistant_message' ? (
-    <div className="msg">
-      <div className="msg-avatar tone-blue">
-        {providerInitials[selectedProvider]}
-      </div>
-      <div className="msg-content">
-        <p className="whitespace-pre-wrap break-words">{event.text}</p>
-        {event.status && <small>Partial reply · {event.status}</small>}
-      </div>
-    </div>
-  ) : event.type === 'user_message' ? (
-    <div className="msg msg-user">
-      <div className="bubble-user">
-        {eventText(event)}
-        {event.status && <div>Incomplete turn · {event.status}</div>}
-        {event.decisions?.map(({ status, outcome }, i) => (
-          <div key={i}>
-            Permission · {status}
-            {outcome && ' · Tool ' + outcome}
-          </div>
-        ))}
-      </div>
-    </div>
-  ) : event.error ? (
-    <div className="view-sub" role="alert">
-      {eventText(event)}
-    </div>
-  ) : event.type === 'turn_completed' && event.status === 'failed' ? (
-    <div role="alert">The harness could not finish this turn.</div>
-  ) : event.type === 'turn_completed' &&
-    !['completed', 'end_turn'].includes(event.status ?? '') ? (
-    <div role="status">Turn ended · {event.status ?? 'unknown'}</div>
-  ) : ['started', 'ready', 'turn_started', 'turn_completed'].includes(
-      event.type,
-    ) ? null : (
-    <div className="tool-card">
-      <div className="tool-head">
-        <span className="tool-name">
-          {event.tool || event.type.replaceAll('_', ' ')}
-        </span>
-        <span className="tool-arg">
-          {event.tool ? event.status : eventText(event)}
-        </span>
-      </div>
-    </div>
-  );
-});
-
 const MemoMemory = memo(MemoryWorkspace);
 
 export default function HarnessDemo() {
-  const [view, setView] = useState<View>('home');
+  const { pathname: path } = useLocation();
+  const pathname = path.replace(/\/+$/, '') || Routes.Root;
+  const navigate = useNavigate();
+  const view =
+    pathname === Routes.HarnessDemo || pathname === Routes.Root
+      ? 'home'
+      : pathname.startsWith(Routes.HarnessDemo + '/')
+        ? pathname.slice(Routes.HarnessDemo.length + 1)
+        : 'product';
+  const setView = useCallback(
+    (next: View) =>
+      navigate(
+        next === 'home' ? Routes.HarnessDemo : Routes.HarnessDemo + '/' + next,
+      ),
+    [navigate],
+  );
+  const [search, setSearch] = useState('');
   const [attempt, setAttempt] = useState(0);
   const [bridge, setBridge] = useState<
     Discovery & {
@@ -484,11 +394,7 @@ export default function HarnessDemo() {
   const canSend = ready && !busy && !working && !!message.trim();
   const [error, setError] = useState('');
   const [memoryIds, setMemoryIds] = useState<string[]>([]);
-  const [datasetText, setDatasetText] = useState('');
-  const datasetIds = useMemo(
-    () => [...new Set(datasetText.split(/[,\s]+/).filter(Boolean))],
-    [datasetText],
-  );
+  const [datasetIds, setDatasetIds] = useState<string[]>([]);
   const [saveChat, setSaveChat] = useState(true);
   const [choosing, setChoosing] = useState(false);
   const [history, setHistory] = useState<Entry[]>();
@@ -676,10 +582,12 @@ export default function HarnessDemo() {
     return () => controller.abort();
   }, [attempt]);
 
-  const returnToChat = useCallback(() => setView('home'), []);
+  const returnToChat = useCallback(() => setView('home'), [setView]);
 
+  useEffect(() => {
+    if (view === 'memory') setMemoryVisited(true);
+  }, [view]);
   function openMemory() {
-    setMemoryVisited(true);
     setView('memory');
   }
 
@@ -827,7 +735,7 @@ export default function HarnessDemo() {
           setChatId(sessionId);
           setSession({ id: sessionId, capability });
           setMemoryIds([]);
-          setDatasetText('');
+          setDatasetIds([]);
         } else {
           const path = '/v1/chats/' + target.id;
           let chat: Chat;
@@ -880,6 +788,7 @@ export default function HarnessDemo() {
       hasUnsavedText,
       memoryIds,
       saveChat,
+      setView,
     ],
   );
 
@@ -1164,7 +1073,13 @@ export default function HarnessDemo() {
   const historyRows = useMemo(
     () =>
       history
-        ?.filter((row) => !sessionId || row.id !== chatId)
+        ?.filter(
+          (row) =>
+            (!sessionId || row.id !== chatId) &&
+            (row.title || 'Saved chat')
+              .toLowerCase()
+              .includes(search.trim().toLowerCase()),
+        )
         .map((row) => (
           <button
             key={row.id}
@@ -1184,89 +1099,63 @@ export default function HarnessDemo() {
             </span>
           </button>
         )),
-    [history, sessionId, chatId, canSwitch, turnActive, startSession],
+    [history, search, sessionId, chatId, canSwitch, turnActive, startSession],
   );
 
-  function openKnowledge() {
-    window.open(Routes.Datasets, '_blank', 'noopener');
-  }
-
+  const hasChat = Boolean(sessionId || events.length);
+  const product =
+    view === 'product' ||
+    view === 'preferences' ||
+    view === 'profile' ||
+    view === 'context';
+  const needsInput = events.some(
+    (row) =>
+      row.type === 'approval_request' || row.type === 'user_input_request',
+  );
   return (
-    <div className="harness-demo window">
-      {bridge && !bridge.local && <ApprovalInbox request={bridgeRequest} />}
-      <div className="app-shell">
-        <aside className="app-sidebar">
-          <div className="side-brand">
-            <div className="brand-mark">R</div>
-            <div className="brand-text">
-              <div className="brand-name">RAGFlow</div>
-              <div className="brand-sub">Desktop · Local</div>
+    <RootLayoutContainer
+      sidebar={
+        <DesktopSidebar
+          status={
+            bridge ? `${connectedCount} harnesses available` : bridgeStatus
+          }
+          needsInput={needsInput}
+        />
+      }
+    >
+      {product && (
+        <ProductWorkspace>
+          {view === 'context' ? (
+            <ContextPicker
+              memoryIds={memoryIds}
+              datasetIds={datasetIds}
+              onDatasetsChange={setDatasetIds}
+              onOpenMemory={openMemory}
+              onOpenKnowledge={() => navigate(Routes.Datasets)}
+              onClear={() => {
+                setMemoryIds([]);
+                setDatasetIds([]);
+              }}
+              onChoose={() => {
+                setView('home');
+                setChoosing(true);
+              }}
+            />
+          ) : view === 'preferences' || view === 'profile' ? (
+            <div className="h-full overflow-auto p-6">
+              <Outlet />
             </div>
-          </div>
-          <div className="nav-label">Workspace</div>
-          <NavButton
-            active={view === 'home'}
-            label="Home"
-            tail="Chat"
-            icon={<MessageSquare />}
-            onClick={() => setView('home')}
-          />
-          <NavButton
-            active={view === 'memory'}
-            label="Memory"
-            tail="Wiki"
-            icon={<Layers3 />}
-            onClick={openMemory}
-          />
-          <NavButton
-            active={false}
-            label="Knowledge"
-            icon={<Database />}
-            onClick={openKnowledge}
-          />
-          <div className="nav-label">Integrations</div>
-          <NavButton
-            active={view === 'models'}
-            label="Models"
-            icon={<Cpu />}
-            onClick={() => setView('models')}
-          />
-          <NavButton
-            active={view === 'mcp'}
-            label="MCP"
-            icon={<Cable />}
-            onClick={() => setView('mcp')}
-          />
-          <NavButton
-            active={view === 'harnesses'}
-            label="Harnesses"
-            icon={<Bot />}
-            onClick={() => setView('harnesses')}
-          />
-          <div className="side-spacer" />
-          <button
-            className="side-harness-card"
-            onClick={() => setView('harnesses')}
-          >
-            <div className="shc-top">
-              <span className={`status-dot ${bridge ? 'on' : 'off'}`} />{' '}
-              <span>Harnesses</span>
-            </div>
-            <div className="shc-count">
-              {bridge ? `${connectedCount} harnesses available` : bridgeStatus}
-            </div>
-            <div className="shc-sub">Local bridge · native protocols</div>
-          </button>
-          <div className="side-user">
-            <div className="avatar">Y</div>
-            <div>
-              <div className="su-name">You</div>
-              <div className="su-sub">Local workspace</div>
-            </div>
-          </div>
-        </aside>
-
-        <main className="main">
+          ) : (
+            <Outlet />
+          )}
+        </ProductWorkspace>
+      )}
+      <div
+        className="harness-demo window"
+        style={{ display: product ? 'none' : undefined }}
+      >
+        {bridge && !bridge.local && <ApprovalInbox request={bridgeRequest} />}
+        <div className="main">
           {view === 'home' && (
             <section className="screen active">
               <div className="application-shell">
@@ -1281,7 +1170,21 @@ export default function HarnessDemo() {
                       + New
                     </button>
                   </div>
+                  {bridge?.local && !!history?.length && (
+                    <div className="px-3 pb-2">
+                      <Input
+                        type="search"
+                        placeholder="Search chats"
+                        aria-label="Search chats"
+                        value={search}
+                        onChange={(e) => setSearch(e.target.value)}
+                      />
+                    </div>
+                  )}
                   <div className="convo-scroll">
+                    {search && !historyRows?.length && (
+                      <p className="view-sub">No matching chats</p>
+                    )}
                     {(sessionId || (events.length > 0 && !savedChat)) && (
                       <div className="convo-item active" aria-current="true">
                         <span className="convo-body">
@@ -1332,15 +1235,22 @@ export default function HarnessDemo() {
                       <div className="chat-head">
                         <div className="chat-head-left">
                           <div className="harness-logo sm tone-blue">
-                            {providerInitials[selectedProvider]}
+                            {hasChat ? (
+                              providerInitials[selectedProvider]
+                            ) : (
+                              <img alt="" src="/logo.svg" className="size-5" />
+                            )}
                           </div>
                           <div>
                             <div className="chat-title">
-                              {providerLabels[selectedProvider]}
+                              {sessionId || events.length
+                                ? providerLabels[selectedProvider]
+                                : 'New chat'}
                             </div>
                             <div className="chat-meta">
-                              {providerProtocols[selectedProvider]} · local
-                              bridge
+                              {hasChat
+                                ? providerProtocols[selectedProvider]
+                                : bridgeStatus}
                             </div>
                           </div>
                         </div>
@@ -1368,9 +1278,14 @@ export default function HarnessDemo() {
                             End chat
                           </button>
                         )}
-                        <button className="memory-chip" onClick={openMemory}>
-                          Memory
-                        </button>
+                        {bridge?.local && (
+                          <button
+                            className="btn ghost sm"
+                            onClick={() => setView('context')}
+                          >
+                            Context · {memoryIds.length + datasetIds.length}
+                          </button>
+                        )}
                       </div>
                       <div
                         className="chat-scroll"
@@ -1385,13 +1300,16 @@ export default function HarnessDemo() {
                       >
                         <div className="chat-thread">
                           {!sessionId && !events.length && (
-                            <div className="placeholder-card">
-                              <div className="eyebrow">Home / Chat</div>
-                              <h2>Start a harness conversation</h2>
+                            <div className="chat-welcome">
+                              <img
+                                src="/logo.svg"
+                                alt=""
+                                className="mx-auto mb-3 size-10"
+                              />
+                              <h2>Start a chat</h2>
                               <p>
-                                Choose an installed harness, start a native
-                                session and keep the provider runtime and
-                                permissions under your control.
+                                Choose an installed agent. You can add Memory
+                                pages and knowledge bases before starting.
                               </p>
                               <button
                                 className="btn primary"
@@ -1479,7 +1397,11 @@ export default function HarnessDemo() {
                                 void sendMessage();
                               }
                             }}
-                            placeholder={`Message ${providerLabels[selectedProvider]}…`}
+                            placeholder={
+                              hasChat
+                                ? `Message ${providerLabels[selectedProvider]}…`
+                                : 'Choose an agent to start…'
+                            }
                             readOnly={!ready}
                           />
                           <div className="composer-foot">
@@ -1661,7 +1583,11 @@ export default function HarnessDemo() {
                         </div>
                         <div className="server-row">
                           <span>Provider</span>
-                          <b>{providerLabels[selectedProvider]}</b>
+                          <b>
+                            {hasChat
+                              ? providerLabels[selectedProvider]
+                              : 'None selected'}
+                          </b>
                         </div>
                         <div className="server-row">
                           <span>Events</span>
@@ -1669,11 +1595,23 @@ export default function HarnessDemo() {
                         </div>
                       </div>
                       <div className="info-section">
-                        <div className="card-kicker">Bridge</div>
-                        <p className="view-sub">
-                          The local bridge launches the user-installed runtime
-                          and keeps credentials outside RAGFlow.
-                        </p>
+                        <div className="card-kicker">Next chat</div>
+                        <div className="server-row">
+                          <span>Memory pages</span>
+                          <b>{memoryIds.length}</b>
+                        </div>
+                        <div className="server-row">
+                          <span>Knowledge bases</span>
+                          <b>{datasetIds.length}</b>
+                        </div>
+                        {bridge?.local && (
+                          <button
+                            className="btn ghost sm"
+                            onClick={() => setView('context')}
+                          >
+                            Choose context
+                          </button>
+                        )}
                       </div>
                     </aside>
                   </>
@@ -1782,7 +1720,7 @@ export default function HarnessDemo() {
                     {bridge?.local && (
                       <button
                         className="btn ghost"
-                        onClick={() => setView('mcp')}
+                        onClick={() => setView('context')}
                       >
                         Next chat · {memoryIds.length} Memory pages ·{' '}
                         {datasetIds.length} datasets
@@ -2057,94 +1995,8 @@ export default function HarnessDemo() {
               )}
             </div>
           )}
-          {view === 'mcp' && (
-            <section className="screen active">
-              <div className="screen-body share-scroll">
-                <div className="share-head">
-                  <h1 className="view-title">MCP · Next chat</h1>
-                </div>
-                {bridge?.local ? (
-                  <div className="card space-y-4">
-                    <p>
-                      Allow the next harness to read selected pages and search
-                      selected datasets. Results can reach its model. Knowledge
-                      searches may use your configured embedding provider.
-                    </p>
-                    <p className="break-all">
-                      Memory pages · {memoryIds.join(', ') || 'None selected'}
-                    </p>
-                    <button className="btn ghost" onClick={openMemory}>
-                      Select pages in Memory
-                    </button>
-                    <label className="block">
-                      Knowledge dataset IDs
-                      <Input
-                        value={datasetText}
-                        onChange={(event) => setDatasetText(event.target.value)}
-                        placeholder="Separate IDs with a comma or space"
-                      />
-                    </label>
-                    <button className="btn ghost" onClick={openKnowledge}>
-                      Open Knowledge
-                    </button>
-                    <p className="view-sub">
-                      Selections clear when a session starts. End that chat to
-                      withdraw access. Native tool support varies by harness.
-                    </p>
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        className="btn ghost"
-                        onClick={() => {
-                          setMemoryIds([]);
-                          setDatasetText('');
-                        }}
-                      >
-                        Clear selection
-                      </button>
-                      <button
-                        className="btn primary"
-                        onClick={() => setView('harnesses')}
-                      >
-                        Choose harness
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <p>Connect from the local desktop to share context.</p>
-                )}
-              </div>
-            </section>
-          )}
-          {view === 'models' && (
-            <section className="screen active">
-              <div className="screen-body share-scroll">
-                <div className="share-head">
-                  <div>
-                    <div className="eyebrow">Integrations / Models</div>
-                    <h1 className="view-title">Models</h1>
-                    <p className="view-sub">
-                      RAGFlow model configuration remains in the existing
-                      integration page.
-                    </p>
-                  </div>
-                  <button
-                    className="btn primary"
-                    onClick={() =>
-                      window.open(
-                        `${Routes.Integrations}${Routes.Model}`,
-                        '_blank',
-                        'noopener',
-                      )
-                    }
-                  >
-                    Open Models
-                  </button>
-                </div>
-              </div>
-            </section>
-          )}
-        </main>
+        </div>
       </div>
-    </div>
+    </RootLayoutContainer>
   );
 }

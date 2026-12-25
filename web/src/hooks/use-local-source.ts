@@ -36,8 +36,8 @@ export interface ICapabilities {
 const DEV_FORCE_LOCAL_FILE_SOURCE =
   import.meta.env.DEV && import.meta.env.VITE_LOCAL_FILE_SOURCE === '1';
 
-export const useCapabilities = () => {
-  const { data } = useQuery<ICapabilities>({
+export const useCapabilitiesQuery = () =>
+  useQuery<ICapabilities>({
     queryKey: ['capabilities'],
     staleTime: Infinity,
     queryFn: async () => {
@@ -49,6 +49,8 @@ export const useCapabilities = () => {
     },
   });
 
+export const useCapabilities = () => {
+  const { data } = useCapabilitiesQuery();
   const capabilities: ICapabilities = {
     local_file_source:
       DEV_FORCE_LOCAL_FILE_SOURCE || Boolean(data?.local_file_source),
