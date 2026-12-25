@@ -1117,7 +1117,9 @@ export default function HarnessDemo() {
       sidebar={
         <DesktopSidebar
           status={
-            bridge ? `${connectedCount} harnesses available` : bridgeStatus
+            bridge
+              ? `${connectedCount} of ${displayedProviders.length} harnesses available`
+              : bridgeStatus
           }
           needsInput={needsInput}
         />
