@@ -131,7 +131,7 @@ export default function McpServer() {
   return (
     <ProfileSettingWrapperCard
       header={
-        <header className="flex flex-row gap-1.5 justify-between items-end">
+        <header className="flex flex-wrap gap-3 justify-between items-end">
           <div>
             <h2 className="text-text-primary text-2xl font-medium">
               {t('mcp.mcpServers')}
@@ -142,7 +142,7 @@ export default function McpServer() {
             </p>
           </div>
 
-          <div className="flex gap-4" role="toolbar">
+          <div className="flex flex-wrap gap-2 lg:gap-4" role="toolbar">
             <SearchInput
               className="w-40"
               value={searchString}
@@ -250,7 +250,7 @@ export default function McpServer() {
             </footer>
           </>
         ) : (
-          <div className="h-full p-5 overflow-x-hidden overflow-y-auto">
+          <div className="h-full p-5 overflow-y-auto [&>*]:max-w-full max-sm:[&>*]:flex-wrap max-sm:[&>*]:gap-3 max-sm:[&>*]:p-4">
             <McpEmptyStateGuard
               mcpList={data.mcp_servers}
               addButton={

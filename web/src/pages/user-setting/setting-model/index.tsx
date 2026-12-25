@@ -167,9 +167,9 @@ const SettingModelV2: FC = () => {
   );
 
   return (
-    <div className="flex w-full h-full border-[0.5px] border-border-button rounded-lg relative overflow-hidden">
+    <div className="flex max-lg:flex-col w-full h-full border-[0.5px] border-border-button rounded-lg relative overflow-hidden">
       <Spotlight />
-      <section className="flex flex-col gap-4 w-[320px] shrink-0 px-5 border-r-[0.5px] border-border-button overflow-auto scrollbar-auto">
+      <section className="flex flex-col gap-4 w-[320px] max-lg:w-full max-lg:h-2/5 max-lg:border-b shrink-0 px-5 border-r-[0.5px] border-border-button overflow-auto scrollbar-auto">
         <Sidebar selection={activeSelection} onSelect={setActiveSelection} />
       </section>
       <section className="flex-1 flex flex-col overflow-hidden">
