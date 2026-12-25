@@ -113,6 +113,33 @@ function rememberAttachment(sessionId?: string, attachKey?: string) {
   }
 }
 
+async function reattach(
+  attachment: string,
+  capability: string,
+  signal: AbortSignal,
+) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await request<Chat & { sessionId: string; chatId: string }>(
+        '/v1/reattach',
+        {
+          method: 'POST',
+          body: attachment,
+          signal,
+          headers: { Authorization: 'Bearer ' + capability },
+        },
+      );
+    } catch (cause) {
+      if (
+        attempt >= 4 ||
+        !(cause instanceof Error && 'status' in cause && cause.status === 425)
+      )
+        throw cause;
+      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+    }
+  }
+}
+
 function transcriptRows(chat: Chat): BridgeEvent[] {
   return chat.messages.map(({ id, role, text, status, decisions }) => ({
     id,
@@ -432,6 +459,18 @@ export default function HarnessDemo() {
   const [message, setMessage] = useState('');
   const [pendingText, setPendingText] = useState('');
   const pendingId = useRef('');
+  const originalInput = useRef({
+    sessionId: '',
+    includeHistory: false,
+    restored: '',
+  });
+  function clearSubmission() {
+    const restored = originalInput.current.restored;
+    if (restored)
+      setMessage((current) => (current === restored ? '' : current));
+    pendingId.current = '';
+    setPendingText('');
+  }
   const canSend = ready && !busy && !working && !!message.trim();
   const [error, setError] = useState('');
   const [memoryIds, setMemoryIds] = useState<string[]>([]);
@@ -573,14 +612,7 @@ export default function HarnessDemo() {
           }
           if (attachment) {
             try {
-              const chat = await request<
-                Chat & { sessionId: string; chatId: string }
-              >('/v1/reattach', {
-                method: 'POST',
-                body: attachment,
-                signal,
-                headers: { Authorization: 'Bearer ' + capability },
-              });
+              const chat = await reattach(attachment, capability, signal);
               if (controller.signal.aborted) return;
               rememberAttachment(chat.sessionId, chat.attachKey);
               setEvents(transcriptRows(chat));
@@ -589,7 +621,11 @@ export default function HarnessDemo() {
               setSession({ id: chat.sessionId, capability });
             } catch (cause) {
               if (controller.signal.aborted) return;
-              if (cause instanceof Error && 'status' in cause)
+              if (
+                cause instanceof Error &&
+                'status' in cause &&
+                cause.status === 409
+              )
                 rememberAttachment();
               setError(
                 'Could not restore the live connection. Check saved history before sending again.',
@@ -929,8 +965,7 @@ export default function HarnessDemo() {
             event.submissionId === pendingId.current &&
             ['completed', 'end_turn'].includes(event.status ?? '')
           ) {
-            pendingId.current = '';
-            setPendingText('');
+            clearSubmission();
             setError('');
           }
           if (event.type === 'save_failed') {
@@ -1011,8 +1046,7 @@ export default function HarnessDemo() {
     ).catch(() => null);
     if (pendingId.current !== id) return;
     if (result && ['completed', 'end_turn'].includes(result.state)) {
-      pendingId.current = '';
-      setPendingText('');
+      clearSubmission();
       setError('');
     } else {
       setError(
@@ -1025,16 +1059,34 @@ export default function HarnessDemo() {
 
   async function sendMessage() {
     if (!canSend || activeInput.current) return;
+    const sent = message.trim();
+    const same = pendingId.current && pendingText.trim() === sent;
     if (
       pendingText &&
-      !window.confirm('Discard the unconfirmed message and send the new draft?')
+      !same &&
+      !window.confirm(
+        'The previous message may have run. Send this as a new message?',
+      )
     )
       return;
-    const sent = message.trim();
-    const submissionId = Array.from(
-      crypto.getRandomValues(new Uint8Array(16)),
-      (byte) => byte.toString(16).padStart(2, '0'),
-    ).join('');
+    if (same && originalInput.current.sessionId !== sessionId) {
+      await checkDelivery(pendingId.current);
+      setError(
+        'This message belongs to a previous session. Check its results and dismiss the warning to submit a new action.',
+      );
+      return;
+    }
+    const submissionId = same
+      ? pendingId.current
+      : Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+          byte.toString(16).padStart(2, '0'),
+        ).join('');
+    if (!same)
+      originalInput.current = {
+        sessionId,
+        includeHistory: Boolean(needsHistory),
+        restored: '',
+      };
     pendingId.current = submissionId;
     const controller = new AbortController();
     activeInput.current = controller;
@@ -1043,19 +1095,26 @@ export default function HarnessDemo() {
     setSending(true);
     setError('');
     try {
-      await request(`/v1/sessions/${sessionId}/input`, {
-        method: 'POST',
-        headers: { ...authorization, Origin: window.location.origin },
-        body: JSON.stringify({
-          message: sent,
-          submissionId,
-          includeHistory: Boolean(needsHistory),
-        }),
-        signal: controller.signal,
-      });
-      if (!controller.signal.aborted) {
-        pendingId.current = '';
-        setPendingText('');
+      const result = await request<{ state: string }>(
+        `/v1/sessions/${sessionId}/input`,
+        {
+          method: 'POST',
+          headers: { ...authorization, Origin: window.location.origin },
+          body: JSON.stringify({
+            message: sent,
+            submissionId,
+            includeHistory: originalInput.current.includeHistory,
+          }),
+          signal: controller.signal,
+        },
+      );
+      if (!controller.signal.aborted && pendingId.current === submissionId) {
+        if (
+          result &&
+          ['completed', 'end_turn', 'dispatched'].includes(result.state)
+        )
+          clearSubmission();
+        else await checkDelivery(submissionId);
       }
     } catch (cause) {
       if (!controller.signal.aborted && pendingId.current === submissionId) {
@@ -1526,9 +1585,8 @@ export default function HarnessDemo() {
                               className="btn ghost sm"
                               disabled={!!message}
                               onClick={() => {
-                                pendingId.current = '';
+                                originalInput.current.restored = pendingText;
                                 setMessage(pendingText);
-                                setPendingText('');
                               }}
                             >
                               Restore draft

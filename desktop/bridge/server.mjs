@@ -412,8 +412,8 @@ function publish(session, type, data = {}) {
     session.saving = saving.then(result => {
       if (!result) return;
       session.saveError = result.error;
-      if (result.saved) publish(session, 'history_changed');
-      else if (!session.stopping) publish(session, 'save_failed', { error: result.error });
+      if (result.saved && (type === 'user_message' || type === 'turn_completed' || type === 'models')) publish(session, 'history_changed');
+      else if (result.error && !session.stopping) publish(session, 'save_failed', { error: result.error });
     });
   }
 }
@@ -927,8 +927,11 @@ async function handle(req, res) {
     if (!session?.owner.local || !session.attachKey || typeof body.attachKey !== 'string' ||
         !secureEquals(session.attachKey, body.attachKey) || session.owner.origin !== device.origin ||
         session.owner.address !== device.address || session.owner.expires <= Date.now() ||
-        session.stopping || session.finished || session.streams.size || !currentDevice(req)) {
+        session.stopping || session.finished || !currentDevice(req)) {
       return json(res, 409, { error: 'Live chat unavailable. Reopen saved chats from history.' });
+    }
+    if (session.streams.size) {
+      return json(res, 425, { error: 'The previous window is still attached.' });
     }
     if (session.sequence !== session.events.size) {
       return json(res, 409, { error: 'Live events expired. Reopen from history after the detached chat closes.' });

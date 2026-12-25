@@ -136,6 +136,7 @@ export function createChatStore(home) {
     let committed = 0;
     let limitError;
     const actions = new Map();
+    let nextProgressSave = 0;
     function save(checkpointTurn) {
       if (limitError) return writes.then(() => ({ error: limitError }));
       if (committed === revision && !checkpointTurn) return;
@@ -176,6 +177,7 @@ export function createChatStore(home) {
         actions.get(event.itemId).outcome = event.status;
         actions.delete(event.itemId);
         revision++;
+        return save(turnId);
       }
       if (event.type === 'turn_completed') actions.clear();
       const modelChanged = event.type === 'models' && session.ready && session.savedModel &&
@@ -206,7 +208,10 @@ export function createChatStore(home) {
       else messages.push({ id: key, turnId, role, text: event.text,
         ...(role === 'user' && { submissionId: event.submissionId, fingerprint: session.submission?.fingerprint }) });
       revision++;
-      if (role === 'user') return save(turnId);
+      if (role === 'user' || Date.now() >= nextProgressSave) {
+        nextProgressSave = Date.now() + 5000;
+        return save(turnId);
+      }
     };
   }
   return { get, list, recorder };
