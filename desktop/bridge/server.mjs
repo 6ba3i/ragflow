@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { captureTargets, createActivity, reviewTargets, savedActivity } from './activity.mjs';
 import { captureWorkspace, workspaceChanges } from './changes.mjs';
 import { createApprovalDelegation } from './delegation.mjs';
 import { startCompanion } from './companion.mjs';
@@ -68,18 +69,22 @@ const devices = new Map();
 const openChats = new Map();
 const closedChanges = new Map();
 
+const noSnapshot = { changes: [], snapshotUnavailable: true };
+
 async function compareWorkspace(session) {
-  if (!session.baseline) return;
-  session.scan ??= captureWorkspace(session.root).then(after => workspaceChanges(session.baseline, after))
-    .catch(() => undefined).finally(() => { session.scan = null; });
-  return session.scan;
+  if (session.baseline) {
+    session.scan ??= captureWorkspace(session.root).then(after => workspaceChanges(session.baseline, after))
+      .catch(() => undefined).finally(() => { session.scan = null; });
+  }
+  const folder = await session.scan;
+  return { ...(folder ?? noSnapshot), ...await session.activity.report() };
 }
 const delegation = createApprovalDelegation({devices, sessions});
 let companion;
 
 function respondDelegated(device, requestId, body) {
   const session = delegation.resolve(device, requestId);
-  respondToRequest(session, 'approval', { requestId, decision: body.decision });
+  return respondToRequest(session, 'approval', { requestId, decision: body.decision });
 }
 
 function registerDevice(req, approvalOnly = false) {
@@ -270,15 +275,19 @@ async function readBody(req, limit = LIMITS.bodyBytes) {
   return JSON.parse(text);
 }
 
-// Local and delegated decisions share one synchronous claim on the native request.
-function respondToRequest(session, kind, body) {
-  const { requestId, decision, answers } = body;
-  const pending = session.pendingApprovals.get(requestId);
-  if (!pending || pending.kind !== kind || pending.generation !== session.generation ||
+function checkRequest(session, kind, requestId, pending) {
+  if (!pending || session.pendingApprovals.get(requestId) !== pending || pending.kind !== kind ||
+      pending.generation !== session.generation ||
       pending.turn !== session.turn || pending.event.expiresAt <= Date.now() ||
       session.finished || session.failing || session.stopping || session.cancelTimer) {
     throw Object.assign(new Error('Request expired or already answered'), { status: 409 });
   }
+}
+
+async function respondToRequest(session, kind, body, req) {
+  const { requestId, decision, answers } = body;
+  const pending = session.pendingApprovals.get(requestId);
+  checkRequest(session, kind, requestId, pending);
   let status = 'answered';
   if (kind === 'user_input') {
     if (!answers || typeof answers !== 'object' || Array.isArray(answers)) {
@@ -294,7 +303,16 @@ function respondToRequest(session, kind, body) {
       : decision === 'cancel' ? 'cancelled' : 'declined';
     if (reviewIncomplete && status === 'approved') throw new Error('Incomplete proposal');
   }
+  let before;
+  if (status === 'approved' && req && body.capture === true && pending.targets?.paths.size) {
+    // The owner saw the paths. A competing decision, revocation or expiry may win during I/O.
+    pending.capture ??= captureTargets(pending.targets.paths);
+    before = await pending.capture;
+    if (session.owner !== currentDevice(req)) throw new Error('Reconnect to the bridge');
+    checkRequest(session, kind, requestId, pending);
+  }
   pending.respond(kind === 'approval' ? decision : answers);
+  if (status === 'approved') session.activity?.approve(pending, before);
   clearTimeout(pending.timer);
   session.pendingApprovals.delete(requestId);
   publish(session, 'request_resolved', { requestId, status, itemId: pending.event.itemId, kind });
@@ -356,6 +374,13 @@ function publish(session, type, data = {}) {
       pending.deny();
       return;
     }
+    if (type === 'approval_request' && session.activity) {
+      pending.targets = reviewTargets(session.root, data.params);
+      if (pending.targets.paths.size && !data.params.reviewIncomplete) {
+        data.params.capturePaths = [...pending.targets.paths.keys()];
+        data.params.saveChanges = Boolean(session.record);
+      }
+    }
     pending.turn = managedTurn;
     data.expiresAt = Date.now() + LIMITS.approvalMs;
     pending.timer = setTimeout(() => {
@@ -407,6 +432,7 @@ function publish(session, type, data = {}) {
     }
   }
   if (type === 'terminal') return;
+  session.activity?.update(event);
   const saving = session.record?.(event, managedTurn);
   if (saving) {
     session.saving = saving.then(result => {
@@ -446,14 +472,13 @@ async function finishSession(session, reason, code = null, signal = null) {
   clearTimeout(session.startTimer);
   clearTimeout(session.orphanTimer);
   session.adapter.close();
-  if (session.baseline && !stopping && devices.has(session.owner.id)) {
+  session.activity?.finish();
+  if (session.activity && !stopping && devices.has(session.owner.id)) {
     await session.scan;
     const report = await compareWorkspace(session);
-    if (report) {
-      if (closedChanges.size >= 32) closedChanges.delete(closedChanges.keys().next().value);
-      closedChanges.set(session.id, { owner: session.owner, report });
-      setTimeout(() => closedChanges.delete(session.id), 60_000).unref();
-    }
+    if (closedChanges.size >= 32) closedChanges.delete(closedChanges.keys().next().value);
+    closedChanges.set(session.id, { owner: session.owner, report });
+    setTimeout(() => closedChanges.delete(session.id), 60_000).unref();
     session.baseline = undefined;
   }
   // Retain output files the harness created in the working directory.
@@ -641,6 +666,7 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
     events: new Map(),
     streams: new Set(),
     pendingApprovals: new Map(),
+    activity: owner.local ? createActivity(chat) : undefined,
     submissions: new Map(chat?.messages.filter(row => row.role === 'user' && row.submissionId)
       .map(row => [row.submissionId, { fingerprint: row.fingerprint, state: row.status || 'completed' }])),
     stderrBytes: 0,
@@ -812,6 +838,11 @@ async function handle(req, res) {
     if (!device.local) return rejectBoundary(res);
     try {
       if (req.method === 'GET' && parts.length === 2) return json(res, 200, await chats.list());
+      if (req.method === 'GET' && parts.length === 4 && parts[3] === 'changes') {
+        const chat = await chats.get(parts[2]);
+        if (!currentDevice(req)) return rejectBoundary(res);
+        return json(res, 200, { ...noSnapshot, ...savedActivity(chat) });
+      }
       if (req.method === 'GET' && parts.length === 3) {
         const { id, provider, createdAt, messages } = await chats.get(parts[2]);
         return json(res, 200, { id, provider, createdAt, messages });
@@ -889,7 +920,7 @@ async function handle(req, res) {
   if (parts[1] === 'approval-inbox' && !device.local) {
     if (req.method === 'GET' && parts.length === 2) return json(res, 200, delegation.inbox(device));
     if (req.method === 'POST' && parts.length === 3) {
-      respondDelegated(device, parts[2], await readBody(req, 16 * 1024));
+      await respondDelegated(device, parts[2], await readBody(req, 16 * 1024));
       return noContent(res);
     }
   }
@@ -959,9 +990,9 @@ async function handle(req, res) {
     if (closed?.owner === device) return json(res, 200, closed.report);
     const active = safeSession(sessionId, device, res);
     if (!active) return;
+    if (active.finished) return json(res, 409, { error: 'Workspace comparison expired.' });
     const report = await compareWorkspace(active);
     if (active.owner !== currentDevice(req)) return rejectBoundary(res);
-    if (!report) return json(res, 409, {error: 'Workspace comparison unavailable or expired.'});
     return json(res, 200, report);
   }
   const session = safeSession(sessionId, device, res);
@@ -1096,7 +1127,7 @@ async function handle(req, res) {
     try {
       const body = await readBody(req);
       if (session.owner !== currentDevice(req)) return rejectBoundary(res);
-      respondToRequest(session, parts[3] === 'approval' ? 'approval' : 'user_input', body);
+      await respondToRequest(session, parts[3] === 'approval' ? 'approval' : 'user_input', body, req);
       return noContent(res);
     } catch (error) {
       return json(res, error.status ?? 400, { error: error.message });

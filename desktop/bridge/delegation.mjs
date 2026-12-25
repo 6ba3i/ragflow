@@ -68,13 +68,14 @@ export function createApprovalDelegation({ devices, sessions }) {
         // Bound each poll even when many chats are waiting for approval.
         if (approvals.length >= 16) return { approvals };
         const event = pending.event;
+        const { capturePaths: _paths, saveChanges: _save, ...params } = event.params;
         approvals.push({
           requestId,
           provider: session.provider,
           event: {
             requestId,
             nativeMethod: event.nativeMethod,
-            params: event.params,
+            params,
             expiresAt: event.expiresAt,
           },
         });

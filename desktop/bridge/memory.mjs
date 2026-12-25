@@ -82,7 +82,7 @@ export function createChatStore(home) {
   async function get(id) {
     if (!valid(id)) throw failure(400, 'Invalid chat ID');
     await existingDirectory(root);
-    const raw = await read(path.join(root, id + '.json'), MAX_BYTES * 7);
+    const raw = await read(path.join(root, id + '.json'), MAX_BYTES * 8);
     if (!raw) throw failure(404, 'Saved chat unavailable');
     const chat = JSON.parse(raw);
     if (chat?.id !== id || typeof chat.provider !== 'string' ||
@@ -143,14 +143,21 @@ export function createChatStore(home) {
       // Until settlement, a crash must leave an incomplete turn and the original resume identity.
       const target = revision;
       const identity = session.context ? chat : {nativeId: session.nativeId, model: session.savedModel};
-      const content = JSON.stringify({
+      const snapshot = {
         id, provider, createdAt, nativeId: identity?.nativeId, model: identity?.model,
-        messages: checkpointTurn ? messages.map(row => row.turnId === checkpointTurn
-          ? { ...row, status: 'interrupted' } : row) : messages,
-      });
+        messages: structuredClone(messages),
+      };
+      if (checkpointTurn) {
+        for (const row of snapshot.messages) {
+          if (row.turnId === checkpointTurn) row.status = 'interrupted';
+        }
+      }
       writes = writes.then(async () => {
         if (!checkpointTurn && committed === target) return;
         try {
+          const changes = await session.activity.report();
+          const content = JSON.stringify({ ...snapshot, changes });
+          if (Buffer.byteLength(content) > MAX_BYTES * 8) return { error: 'Chat save limit reached.' };
           await directory(root);
           await atomicWrite(path.join(root, id + '.json'), content);
           if (!checkpointTurn) committed = target;
@@ -162,7 +169,7 @@ export function createChatStore(home) {
       return writes;
     }
     return (event, turnId) => {
-      // Keep outcomes only. Never store native arguments, questions or reusable decisions.
+      // Only the local changes report carries file evidence. Keep it out of transcript and Memory.
       if (event.type === 'request_resolved' && event.kind === 'approval' && turnId) {
         const user = messages.findLast(row => row.turnId === turnId && row.role === 'user');
         if (!user || user.decisions?.length >= 32) return;
@@ -179,7 +186,10 @@ export function createChatStore(home) {
         revision++;
         return save(turnId);
       }
-      if (event.type === 'turn_completed') actions.clear();
+      if (event.type === 'turn_completed' || event.type === 'terminal') {
+        actions.clear();
+        session.activity.completeTurn(messages, turnId);
+      }
       const modelChanged = event.type === 'models' && session.ready && session.savedModel &&
         !session.context && !turnId && messages.length > 0;
       if (modelChanged || event.type === 'turn_completed' || event.type === 'terminal') {
