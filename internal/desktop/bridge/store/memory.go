@@ -371,7 +371,16 @@ func plain(value string) string {
 	return truncate(strings.NewReplacer("\r", " ", "\n", " ", "`", " ").Replace(value), 512)
 }
 
-func (m *Memory) Search(query string, pages []string) (any, error) {
+type SearchHit struct {
+	Path     string `json:"path"`
+	Revision string `json:"revision"`
+	Line     int    `json:"line"`
+	Citation string `json:"citation"`
+	Snippet  string `json:"snippet"`
+	Score    int    `json:"score"`
+}
+
+func (m *Memory) Search(query string, pages []string) ([]SearchHit, error) {
 	if strings.TrimSpace(query) == "" || len([]rune(query)) > 512 {
 		return nil, failure(400, "memory query is required and must not exceed 512 characters")
 	}
@@ -394,15 +403,7 @@ func (m *Memory) Search(query string, pages []string) (any, error) {
 	if len(pages) > 512 {
 		return nil, failure(413, "too many memory pages in search scope")
 	}
-	type result struct {
-		Path     string `json:"path"`
-		Revision string `json:"revision"`
-		Line     int    `json:"line"`
-		Citation string `json:"citation"`
-		Snippet  string `json:"snippet"`
-		Score    int    `json:"score"`
-	}
-	results, visited := []result{}, map[string]bool{}
+	results, visited := []SearchHit{}, map[string]bool{}
 	for _, name := range pages {
 		if visited[name] {
 			continue
@@ -425,7 +426,7 @@ func (m *Memory) Search(query string, pages []string) (any, error) {
 			if score == 0 {
 				continue
 			}
-			results = append(results, result{name, page.Revision, line + 1, fmt.Sprintf("%s:%d", name, line+1), truncate(value, 500), score})
+			results = append(results, SearchHit{name, page.Revision, line + 1, fmt.Sprintf("%s:%d", name, line+1), truncate(value, 500), score})
 			sort.Slice(results, func(i, j int) bool {
 				if results[i].Score != results[j].Score {
 					return results[i].Score > results[j].Score
@@ -460,7 +461,7 @@ func (m *Memory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		versions, err = m.History(name)
 		result = map[string]any{"versions": versions}
 	case r.Method == http.MethodGet && action == "/search":
-		var results any
+		var results []SearchHit
 		results, err = m.Search(r.URL.Query().Get("q"), nil)
 		result = map[string]any{"results": results}
 	case (r.Method == http.MethodPut && action == "") || (r.Method == http.MethodPost && action == "/restore"):

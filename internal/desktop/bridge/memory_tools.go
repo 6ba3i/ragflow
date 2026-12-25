@@ -267,19 +267,8 @@ func (s *scope) callSelectedPages(name string, args memoryToolArguments) (object
 	if args.Kind != "" && args.Kind != "note" {
 		return mcpText(object{"results": results, "next_cursor": next, "mode_used": "keyword"})
 	}
-	value, err := s.memory.Search(args.Query, s.pages)
+	hits, err := s.memory.Search(args.Query, s.pages)
 	if err != nil {
-		return nil, err
-	}
-	var hits []struct {
-		Path, Revision, Snippet string
-		Line                    int
-	}
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(encoded, &hits); err != nil {
 		return nil, err
 	}
 	offset := 0
