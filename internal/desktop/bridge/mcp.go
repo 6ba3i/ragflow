@@ -182,8 +182,13 @@ func (s *scope) dispatch(ctx context.Context, message json.RawMessage) any {
 			if errors.As(err, &failure) {
 				code, message = failure.code, failure.message
 			}
-			result, _ = mcpText(object{"error": object{"code": code, "message": message, "retryable": false}})
-			result["isError"] = true
+			result = object{
+				"isError": true,
+				"content": []object{{"type": "text", "text": message}},
+				"structuredContent": object{"error": object{
+					"code": code, "message": message, "retryable": false,
+				}},
+			}
 		}
 		response["result"] = result
 	default:
