@@ -190,7 +190,8 @@ export function createChatStore(home) {
         return writes.then(() => ({ error: limitError }));
       }
       if (previous) previous.text = append ? previous.text + event.text : event.text;
-      else messages.push({ id: key, turnId, role, text: event.text });
+      else messages.push({ id: key, turnId, role, text: event.text,
+        ...(role === 'user' && { submissionId: event.submissionId, fingerprint: session.submission?.fingerprint }) });
       revision++;
     };
   }

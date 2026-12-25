@@ -72,6 +72,7 @@ type BridgeEvent = NativeRequestEvent & {
   recovery?: keyof typeof recoveryHelp;
   id: string;
   sequence?: number;
+  submissionId?: string;
   turnId?: string;
   type: string;
   provider?: string;
@@ -392,6 +393,7 @@ export default function HarnessDemo() {
     !events.some((row) => row.type === 'turn_completed');
   const [message, setMessage] = useState('');
   const [pendingText, setPendingText] = useState('');
+  const pendingId = useRef('');
   const canSend = ready && !busy && !working && !!message.trim();
   const [error, setError] = useState('');
   const [memoryIds, setMemoryIds] = useState<string[]>([]);
@@ -726,6 +728,7 @@ export default function HarnessDemo() {
         setShowEarlier(false);
         setUnsaved('');
         if (!reopening) {
+          pendingId.current = '';
           setPendingText('');
           setMessage('');
         }
@@ -839,6 +842,15 @@ export default function HarnessDemo() {
 
             continue;
           }
+          if (
+            event.submissionId &&
+            event.submissionId === pendingId.current &&
+            ['completed', 'end_turn'].includes(event.status ?? '')
+          ) {
+            pendingId.current = '';
+            setPendingText('');
+            setError('');
+          }
           if (event.type === 'save_failed') {
             setUnsaved(eventText(event));
             continue;
@@ -909,6 +921,25 @@ export default function HarnessDemo() {
     }
   }
 
+  async function checkDelivery(id: string) {
+    const result = await bridgeRequest<{ state: string }>(
+      `/v1/sessions/${sessionId}/submissions/${id}`,
+      { signal: AbortSignal.timeout(5000) },
+    ).catch(() => null);
+    if (pendingId.current !== id) return;
+    if (result && ['completed', 'end_turn'].includes(result.state)) {
+      pendingId.current = '';
+      setPendingText('');
+      setError('');
+    } else {
+      setError(
+        result && result.state !== 'unknown'
+          ? `Message status · ${result.state}. Check the conversation before sending again.`
+          : 'Delivery is uncertain. Check the conversation before sending again.',
+      );
+    }
+  }
+
   async function sendMessage() {
     if (!canSend || activeInput.current) return;
     if (
@@ -917,6 +948,11 @@ export default function HarnessDemo() {
     )
       return;
     const sent = message.trim();
+    const submissionId = Array.from(
+      crypto.getRandomValues(new Uint8Array(16)),
+      (byte) => byte.toString(16).padStart(2, '0'),
+    ).join('');
+    pendingId.current = submissionId;
     const controller = new AbortController();
     activeInput.current = controller;
     setPendingText(message);
@@ -929,18 +965,22 @@ export default function HarnessDemo() {
         headers: { ...authorization, Origin: window.location.origin },
         body: JSON.stringify({
           message: sent,
+          submissionId,
           includeHistory: Boolean(needsHistory),
         }),
         signal: controller.signal,
       });
-      if (!controller.signal.aborted) setPendingText('');
-    } catch (cause) {
       if (!controller.signal.aborted) {
-        setError(
-          cause instanceof Error && 'status' in cause
-            ? cause.message
-            : 'Delivery is uncertain. Check the conversation before sending again.',
-        );
+        pendingId.current = '';
+        setPendingText('');
+      }
+    } catch (cause) {
+      if (!controller.signal.aborted && pendingId.current === submissionId) {
+        if (!(cause instanceof Error && 'status' in cause)) {
+          await checkDelivery(submissionId);
+          return;
+        }
+        setError(cause.message);
       }
     } finally {
       if (activeInput.current === controller) activeInput.current = null;
@@ -1375,16 +1415,27 @@ export default function HarnessDemo() {
                           <div className="info-note">
                             <details>
                               <summary>
-                                Previous message was not confirmed
+                                Check the previous message before retrying
                               </summary>
                               <p className="whitespace-pre-wrap break-words">
                                 {pendingText}
                               </p>
                             </details>
+                            {sessionId && pendingId.current && (
+                              <button
+                                className="btn ghost sm"
+                                onClick={() =>
+                                  void checkDelivery(pendingId.current)
+                                }
+                              >
+                                Check delivery
+                              </button>
+                            )}
                             <button
                               className="btn ghost sm"
                               disabled={!!message}
                               onClick={() => {
+                                pendingId.current = '';
                                 setMessage(pendingText);
                                 setPendingText('');
                               }}
@@ -1393,7 +1444,10 @@ export default function HarnessDemo() {
                             </button>
                             <button
                               className="btn ghost sm"
-                              onClick={() => setPendingText('')}
+                              onClick={() => {
+                                pendingId.current = '';
+                                setPendingText('');
+                              }}
                             >
                               Dismiss
                             </button>

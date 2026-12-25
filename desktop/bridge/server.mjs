@@ -287,6 +287,11 @@ function publish(session, type, data = {}) {
     }
   }
   if (type === 'turn_completed' || type === 'terminal') {
+    if (session.submission) {
+      session.submission.state = type === 'terminal' ? 'interrupted' : data.status || 'unknown';
+      data.submissionId = session.submission.id;
+      session.submission = undefined;
+    }
     clearTimeout(session.cancelTimer);
     session.cancelTimer = null;
   }
@@ -590,6 +595,8 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
     events: new Map(),
     streams: new Set(),
     pendingApprovals: new Map(),
+    submissions: new Map(chat?.messages.filter(row => row.role === 'user' && row.submissionId)
+      .map(row => [row.submissionId, { fingerprint: row.fingerprint, state: row.status || 'completed' }])),
     stderrBytes: 0,
     stderrWindow: performance.now(),
     finished: false,
@@ -936,13 +943,25 @@ async function handle(req, res) {
       session.selecting = false;
     }
   }
+  if (req.method === 'GET' && parts[3] === 'submissions' && parts.length === 5) {
+    return json(res, 200, { state: session.submissions.get(parts[4])?.state ?? 'unknown' });
+  }
   if (req.method === 'POST' && parts[3] === 'input') {
     try {
       const body = await readBody(req);
+      const id = body.submissionId;
+      if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) throw new Error('Message ID required. Update the desktop UI.');
+      if (typeof body.message !== 'string' || !body.message.trim()) throw new Error('Message required');
+      const fingerprint = createHash('sha256').update(JSON.stringify([body.message, body.includeHistory === true])).digest('hex');
+      const previous = session.submissions.get(id);
+      if (previous) {
+        if (previous.fingerprint !== fingerprint) return json(res, 409, { error: 'Message ID already used for different input' });
+        return json(res, 200, { state: previous.state });
+      }
+      if (session.submissions.size >= 1024) return json(res, 409, {error: 'Session message limit reached. Start another chat.'});
       if (!session.ready || session.finished || session.failing || session.stopping || session.selecting || session.turn) {
         return json(res, 409, { error: 'Session is not idle and ready' });
       }
-      if (typeof body.message !== 'string' || !body.message.trim()) throw new Error('Message required');
       if (session.context && body.includeHistory !== true) {
         return json(res, 409, { error: 'Confirm sharing prior messages to continue this chat.' });
       }
@@ -953,14 +972,18 @@ async function handle(req, res) {
       const turn = opaqueId('turn');
       if (Buffer.byteLength(JSON.stringify(input)) > LIMITS.frameBytes - 4096) throw new Error('Message too large');
       session.turn = turn;
-      publish(session, 'user_message', { text: body.message, turnId: turn });
+      const submission = { id, state: 'accepted', fingerprint };
+      session.submission = submission;
+      session.submissions.set(id, submission);
+      publish(session, 'user_message', { text: body.message, turnId: turn, submissionId: id });
       try {
+        submission.state = 'dispatched';
         await session.adapter.input(input);
       } catch (error) {
         if (session.turn === turn) publish(session, 'turn_completed', { status: 'failed', recovery: recoveryReason(error) });
         throw error;
       }
-      return noContent(res);
+      return json(res, 200, { state: submission.state });
     } catch (error) {
       return json(res, 400, { error: error.message });
     }
