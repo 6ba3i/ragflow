@@ -377,6 +377,30 @@ func (a *acp) handle(message map[string]any) {
 			}
 			fields["tool"] = tool
 		}
+		if a.c.Provider == "codebuddy" {
+			meta := object(update["_meta"])
+			if truth(meta["codebuddy.ai/isSubagent"]) {
+				agentID := text(update["toolCallId"])
+				if agentID != "" {
+					name := text(meta["codebuddy.ai/memberName"])
+					if name == "" {
+						name = text(meta["codebuddy.ai/subagentType"])
+					}
+					if name == "" {
+						name = "CodeBuddy subagent"
+					}
+					activity := text(update["title"])
+					output := acpText(update["content"])
+					childStatus := status
+					if childStatus == "in_progress" {
+						childStatus = "running"
+					}
+					child := Event{"agentId": agentID, "turnId": turn, "name": name, "description": text(meta["codebuddy.ai/description"]),
+						"parentToolId": agentID, "status": childStatus, "activity": activity, "output": output}
+					emit(a.c, "agent_update", child)
+				}
+			}
+		}
 		emit(a.c, event, fields)
 	case "plan":
 		title := text(update["title"])
@@ -393,6 +417,21 @@ func (a *acp) handle(message map[string]any) {
 	default:
 		emit(a.c, "protocol_event", Event{"method": kind})
 	}
+}
+
+func acpText(value any) string {
+	if textValue, ok := value.(string); ok {
+		return clipped(textValue, 4096)
+	}
+	for _, item := range array(value) {
+		block := object(item)
+		if text(block["type"]) == "content" {
+			if content := object(block["content"]); text(content["type"]) == "text" {
+				return clipped(text(content["text"]), 4096)
+			}
+		}
+	}
+	return ""
 }
 
 func (a *acp) subagent(parent string, update map[string]any) {

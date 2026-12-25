@@ -491,6 +491,9 @@ func (c *claudeClient) handle(message Event) {
 	}
 	turn := c.active
 	if kind == "result" {
+		if message["subtype"] == "async_launched" {
+			return
+		}
 		failed := claudeTruthy(message["is_error"]) || message["subtype"] != "success"
 		if !c.hasText && !failed && text(message["result"]) != "" {
 			publish("assistant_message", Event{"turnId": turn, "text": message["result"]})
