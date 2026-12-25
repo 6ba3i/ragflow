@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { open, opendir } from 'node:fs/promises';
+import { lstat, open, opendir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 
 const MAX_FILE_BYTES = 32 * 1024;
@@ -10,6 +10,78 @@ const EXCLUDED_DIRECTORIES = new Set(['node_modules', 'vendor', 'dist', 'build',
 const TEXT_FILE = /\.(?:[cm]?[jt]sx?|json|md|txt|css|less|scss|html|go|rs|toml|yaml|yml|sh|sql|xml|svg)$/i;
 const SENSITIVE_NAME = /(?:^|[._-])(?:env|secrets?|credentials?|tokens?|passwords?|private|auth|oauth|accounts?|api[_-]?keys?|keyring|keychain|id_rsa|id_ed25519)(?:$|[._-])|\.(?:pem|key|p12|pfx|keystore)$/i;
 const SENSITIVE_CONTENT = /-----BEGIN [^\n]*PRIVATE KEY-----|(?:api[_-]?key|password|secret|access[_-]?token)\s*[:=]\s*["'][^"'\s]{8,}["']/i;
+
+async function readRecord(location, name, remaining) {
+  const handle = await open(location, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1) return;
+    const record = {
+      size: stat.size,
+      signature: `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.mode}`,
+    };
+    if (!TEXT_FILE.test(name)) return { ...record, omitted: 'Content unavailable for this file type.' };
+    if (stat.size > MAX_FILE_BYTES || stat.size > remaining) {
+      return { ...record, omitted: 'Content exceeded the snapshot limit.' };
+    }
+    const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const result = await handle.read(buffer, length, buffer.length - length, null);
+      if (!result.bytesRead) break;
+      length += result.bytesRead;
+    }
+    const after = await handle.stat();
+    if (after.nlink !== 1 || length !== stat.size || after.size !== stat.size ||
+        after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) {
+      throw new Error('File changed during capture');
+    }
+    const content = buffer.subarray(0, length);
+    if (content.includes(0)) return { ...record, omitted: 'Binary content omitted.' };
+    const text = content.toString('utf8');
+    if (!visibleText(text)) {
+      return { ...record, omitted: 'Content omitted for privacy or unsupported encoding.' };
+    }
+    return { size: stat.size, text, signature: createHash('sha256').update(content).digest('hex') + ':' + stat.mode };
+  } finally {
+    await handle.close();
+  }
+}
+
+export function visiblePath(name) {
+  return typeof name === 'string' && name.length > 0 && name.length <= 1024 && !/\p{Cc}|\p{Cf}/u.test(name) && name.split('/').every(part =>
+    !part.startsWith('.') && !SENSITIVE_NAME.test(part) && !EXCLUDED_DIRECTORIES.has(part) && !part.startsWith('dist-'));
+}
+
+export function visibleText(text) {
+  return typeof text === 'string' && Buffer.byteLength(text) <= MAX_FILE_BYTES &&
+    !text.includes('\0') && !text.includes('\uFFFD') && !SENSITIVE_CONTENT.test(text);
+}
+
+// Only inspect exact approved paths. A missing file is distinct from an unreadable one.
+export async function captureFile(root, name) {
+  if (process.platform !== 'linux' || !visiblePath(name) || name.startsWith('/')) return;
+  const parts = name.split('/');
+  const leaf = parts.pop();
+  if (!leaf || parts.length > 32) return;
+  const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+  let directory;
+  try {
+    directory = await open(root, flags);
+    for (const part of parts) {
+      const parent = directory;
+      directory = await open(`/proc/self/fd/${parent.fd}/${part}`, flags);
+      await parent.close();
+    }
+    const location = `/proc/self/fd/${directory.fd}/${leaf}`;
+    if (!(await lstat(location)).isFile()) return;
+    return await readRecord(location, leaf, MAX_FILE_BYTES);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+  } finally {
+    await directory?.close().catch(() => {});
+  }
+}
 
 // Linux descriptor-relative traversal keeps renamed directories and links from escaping the pinned root.
 export async function captureWorkspace(root) {
@@ -59,50 +131,13 @@ export async function captureWorkspace(root) {
             omitted++;
             continue;
           }
-          handle = await open(location, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-          const stat = await handle.stat();
-          if (!stat.isFile() || stat.nlink !== 1) {
+          const record = await readRecord(location, entry.name, MAX_SNAPSHOT_BYTES - bytes);
+          if (!record) {
             omitted++;
             continue;
           }
-          const record = {
-            size: stat.size,
-            signature: `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.mode}`,
-            omitted: 'Content unavailable for this file type.',
-          };
           files.set(name, record);
-          if (!TEXT_FILE.test(entry.name)) continue;
-          if (stat.size > MAX_FILE_BYTES || bytes + stat.size > MAX_SNAPSHOT_BYTES) {
-            record.omitted = 'Content exceeded the snapshot limit.';
-            continue;
-          }
-          const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
-          let length = 0;
-          while (length < buffer.length) {
-            const result = await handle.read(buffer, length, buffer.length - length, null);
-            if (!result.bytesRead) break;
-            length += result.bytesRead;
-          }
-          const after = await handle.stat();
-          if (after.nlink !== 1 || length !== stat.size || after.size !== stat.size ||
-              after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) {
-            files.delete(name);
-            complete = false;
-            continue;
-          }
-          if (length > MAX_FILE_BYTES || buffer.subarray(0, length).includes(0)) {
-            record.omitted = 'Binary or oversized content omitted.';
-            continue;
-          }
-          const text = buffer.subarray(0, length).toString('utf8');
-          if (text.includes('\uFFFD') || SENSITIVE_CONTENT.test(text)) {
-            record.omitted = 'Content omitted for privacy or unsupported encoding.';
-            continue;
-          }
-          bytes += length;
-          record.text = text;
-          delete record.omitted;
-          record.signature = createHash('sha256').update(buffer.subarray(0, length)).digest('hex') + ':' + stat.mode;
+          if (record.text !== undefined) bytes += record.size;
         } catch {
           files.delete(name);
           complete = false;
