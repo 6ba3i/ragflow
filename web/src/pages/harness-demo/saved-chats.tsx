@@ -11,6 +11,8 @@ export type Entry = {
   createdAt: string;
   count: number;
 };
+export type AgentTool = { id: string; name: string; status: string };
+
 export type Chat = {
   provider: ProviderName;
   sessionId?: string;
@@ -25,6 +27,8 @@ export type Chat = {
     description?: string;
     status: string;
     activity?: string;
+    output?: string;
+    tools?: AgentTool[];
   }[];
   messages: {
     id: string;

@@ -135,6 +135,8 @@ function transcriptRows(chat: Chat): BridgeEvent[] {
       description: agent.description,
       status: agent.status,
       activity: agent.activity,
+      output: agent.output,
+      tools: agent.tools,
     });
     agentsByTurn.set(agent.turnId ?? '', rows);
   }
@@ -200,7 +202,7 @@ function retireRequests(events: BridgeEvent[], status?: string) {
   );
   if (!status) return remaining;
   return remaining.map((row) =>
-    row.type === 'tool_started' &&
+    (row.type === 'tool_started' || row.type === 'agent_update') &&
     ['running', 'pending', 'in_progress', 'inProgress'].includes(
       row.status ?? '',
     )
@@ -224,15 +226,14 @@ function appendEvent(events: BridgeEvent[], event: BridgeEvent) {
     );
   }
   if (event.type === 'agent_update') {
-    const index = events.findIndex(
-      (row) =>
-        row.type === 'agent_update' &&
-        row.agentId === event.agentId &&
-        row.turnId === event.turnId,
-    );
-    if (index >= 0) {
+    // Earlier bridges used the child turn ID for deltas and the parent ID for completion.
+    for (let index = events.length - 1; index >= 0; index--) {
+      const row = events[index];
+      if (row.type === 'user_message') break;
+      if (row.type !== 'agent_update' || row.agentId !== event.agentId)
+        continue;
       const updated = events.slice();
-      updated[index] = { ...events[index], ...event };
+      updated[index] = { ...row, ...event, id: row.id };
       return updated;
     }
   }

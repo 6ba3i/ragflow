@@ -10,7 +10,7 @@ import {
 import { MarkdownRemarkPluginsLite } from '@/constants/markdown-remark-plugins';
 import markdownStyles from '@/components/markdown-content/index.module.less';
 import { NativeRequest, type NativeRequestEvent } from './native-request';
-import type { ProviderName } from './saved-chats';
+import type { AgentTool, ProviderName } from './saved-chats';
 
 export type ChatRowEvent = NativeRequestEvent & {
   type: string;
@@ -29,6 +29,8 @@ export type ChatRowEvent = NativeRequestEvent & {
   name?: string;
   description?: string;
   activity?: string;
+  output?: string;
+  tools?: AgentTool[];
 };
 
 const ProviderInitials: Record<ProviderName, string> = {
@@ -55,6 +57,10 @@ const StatusLabels: Record<string, string> = {
   inProgress: 'Running',
   running: 'Running',
   pending: 'Pending',
+  idle: 'Idle',
+  unknown: 'Unknown',
+  stopped: 'Stopped',
+  disconnected: 'Disconnected',
   completed: 'Completed',
   failed: 'Failed',
   approved: 'Allowed',
@@ -143,34 +149,72 @@ export default memo(function ChatRow({
     );
   }
   if (event.type === 'agent_update') {
+    const status = event.status || 'unknown';
+    const active = ['running', 'pending', 'in_progress', 'inProgress'].includes(
+      status,
+    );
+    const Icon = active
+      ? LoaderCircle
+      : status === 'completed'
+        ? CheckCircle2
+        : CircleAlert;
     return (
-      <div
-        className={`border-b border-border-default py-2 text-sm${event.parentAgentId ? ' ml-4' : ''}`}
-      >
-        <div className="flex min-w-0 items-start gap-2">
-          <LoaderCircle
+      <details className="min-w-0 rounded-xl border border-border-default bg-bg-card text-sm">
+        <summary className="cursor-pointer break-words px-3 py-2 text-text-primary">
+          <Icon
             size={15}
-            className={`mt-0.5 shrink-0 text-text-secondary${['running', 'pending', 'in_progress', 'inProgress'].includes(event.status ?? '') ? ' animate-spin' : ''}`}
             aria-hidden="true"
+            className={`mx-1 inline-block ${active ? 'animate-spin' : ''}`}
           />
-          <span className="min-w-0 flex-1 break-words text-text-primary">
-            {event.name || 'Subagent'}
-            {event.description && (
-              <span className="block text-xs text-text-secondary">
-                {event.description}
-              </span>
-            )}
-            {event.activity && (
-              <span className="block text-xs text-text-secondary">
-                {event.activity}
-              </span>
-            )}
+          <strong>{event.name || 'Subagent'}</strong>
+          <span className="ml-2 text-text-secondary">
+            {StatusLabels[status] ?? status}
           </span>
-          <span className="text-text-secondary">
-            {StatusLabels[event.status ?? ''] ?? event.status}
-          </span>
+          {active && event.activity && (
+            <span className="ml-2 text-xs text-text-secondary">
+              {event.activity}
+            </span>
+          )}
+          {!!event.tools?.length && (
+            <span className="ml-2 text-xs text-text-secondary">
+              {event.tools.length} tool{' '}
+              {event.tools.length === 1 ? 'call' : 'calls'}
+            </span>
+          )}
+        </summary>
+        <div className="space-y-2 break-words border-t border-border-default px-3 py-2 text-text-secondary">
+          {event.description && <p dir="auto">{event.description}</p>}
+          {!!event.tools?.length && (
+            <ol>
+              {event.tools.map((tool) => (
+                <li key={tool.id} className="flex justify-between gap-3 py-1">
+                  <span className="min-w-0">
+                    {ToolLabels[tool.name] || tool.name || 'Tool'}
+                  </span>
+                  <span>{StatusLabels[tool.status] ?? tool.status}</span>
+                </li>
+              ))}
+            </ol>
+          )}
+          {event.output ? (
+            <div>
+              <div className="text-xs">Latest reply</div>
+              <p
+                dir="auto"
+                className="max-h-64 overflow-auto whitespace-pre-wrap text-text-primary"
+              >
+                {event.output}
+              </p>
+            </div>
+          ) : (
+            <p>
+              {active
+                ? 'Waiting for the agent’s reply…'
+                : 'No separate reply was recorded.'}
+            </p>
+          )}
         </div>
-      </div>
+      </details>
     );
   }
   if (event.error) {
