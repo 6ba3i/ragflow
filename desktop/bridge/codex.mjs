@@ -135,7 +135,9 @@ export function createCodexAdapter(session, sendLine, publish, failSession) {
     const proposal = proposals.get(params.itemId);
     const changes = fileChange && proposal && params.threadId === threadId && params.turnId && proposal.turnId === params.turnId
       ? proposal.changes : undefined;
-    const reviewIncomplete = fileChange && !changes;
+    const reviewIncomplete = fileChange ? !changes :
+      permissions ? !params.permissions || !Object.keys(params.permissions).length :
+        !params.command && !params.networkApprovalContext;
     const choices = permissions ? ['accept', 'decline'] : ['accept', 'decline', 'cancel'];
     const availableDecisions = choices.filter(choice =>
       (!params.availableDecisions || params.availableDecisions.includes(choice)) &&
@@ -147,6 +149,9 @@ export function createCodexAdapter(session, sendLine, publish, failSession) {
       itemId: params.itemId,
       respond(decision) {
         if (!availableDecisions.includes(decision)) throw new Error('Unsupported approval choice');
+        if (decision === 'accept' && fileChange && proposals.get(params.itemId) !== proposal) {
+          throw new Error('The file proposal has changed');
+        }
         proposals.delete(params.itemId);
         respond(id, permissions
           ? { permissions: decision === 'accept' ? params.permissions : {}, scope: 'turn' }
@@ -158,7 +163,7 @@ export function createCodexAdapter(session, sendLine, publish, failSession) {
       },
     });
     publish(session, 'approval_request', {
-      requestId, nativeMethod: method, turnId: params.turnId,
+      requestId, nativeMethod: method, turnId: params.turnId, itemId: params.itemId,
       params: {
         command: params.command, cwd: params.cwd, reason: params.reason,
         kind: params.kind, grantRoot: params.grantRoot, itemId: params.itemId,

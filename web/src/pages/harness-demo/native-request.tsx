@@ -1,9 +1,17 @@
-import { useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  useEffect,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+  type MouseEvent,
+} from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { ChangeDiff } from './change-diff';
 
 export type NativeRequestEvent = {
   requestId?: string;
+  expiresAt?: number;
   nativeMethod?: string;
   params?: {
     options?: { optionId: string; name: string; kind: string }[];
@@ -21,6 +29,7 @@ export type NativeRequestEvent = {
     locations?: unknown;
     content?: unknown;
     reviewIncomplete?: boolean;
+    scope?: unknown;
   };
   questions?: {
     id: string;
@@ -38,6 +47,20 @@ const Labels: Record<string, string> = {
   cancel: 'Cancel',
 };
 
+const DetailLabels: Record<string, string> = {
+  command: 'Command',
+  tool: 'Tool',
+  reason: 'Reason',
+  cwd: 'Working directory',
+  kind: 'Action',
+  permissions: 'Requested permissions or tool input',
+  networkApprovalContext: 'Network access',
+  grantRoot: 'Requested root access',
+  scope: 'Permission scope',
+  locations: 'Affected locations',
+  itemId: 'Action identifier',
+};
+
 export function NativeRequest({
   event,
   respond,
@@ -48,8 +71,21 @@ export function NativeRequest({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [textAnswers, setTextAnswers] = useState<Record<string, string>>({});
-  const { params, questions, requestId } = event;
+  const [now, setNow] = useState(Date.now);
+  const { params, questions, requestId, expiresAt } = event;
+  const expired = expiresAt !== undefined && now >= expiresAt;
+  useEffect(() => {
+    if (expiresAt === undefined || expired) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [expiresAt, expired]);
   async function send(response: object) {
+    if (expiresAt !== undefined && Date.now() >= expiresAt) {
+      setNow(Date.now());
+      setError('This request has expired.');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
@@ -63,6 +99,10 @@ export function NativeRequest({
         cause instanceof Error ? cause.message : 'Could not send the response',
       );
     }
+  }
+  function decide(e: MouseEvent<HTMLButtonElement>) {
+    const { decision, optionId } = e.currentTarget.dataset;
+    void send({ decision: optionId ? { optionId } : decision });
   }
   function changeTextAnswer(e: ChangeEvent<HTMLInputElement>) {
     const { name, value } = e.target;
@@ -86,14 +126,27 @@ export function NativeRequest({
     }
     void send({ answers: Object.fromEntries(answers) });
   }
-  const { options, availableDecisions, reviewIncomplete, ...details } =
-    params ?? {};
+  const {
+    options,
+    availableDecisions,
+    reviewIncomplete,
+    changes,
+    content,
+    ...details
+  } = params ?? {};
   return (
     <div className="tool-card space-y-2 break-words">
+      {expiresAt !== undefined && (
+        <p role={expired ? 'status' : undefined}>
+          {expired
+            ? 'This request has expired.'
+            : `Expires in ${Math.ceil((expiresAt - now) / 1000)} seconds`}
+        </p>
+      )}
       {questions ? (
         <form className="space-y-2" onSubmit={submit}>
           {questions.map((q, i) => (
-            <fieldset key={q.id} disabled={busy}>
+            <fieldset key={q.id} disabled={busy || expired}>
               <legend className="font-medium">{q.header}</legend>
               <p>{q.question}</p>
               {(!q.isOther || q.multiSelect) &&
@@ -133,7 +186,7 @@ export function NativeRequest({
               )}
             </fieldset>
           ))}
-          <Button disabled={busy} type="submit">
+          <Button disabled={busy || expired} type="submit">
             Send answers
           </Button>
         </form>
@@ -152,11 +205,24 @@ export function NativeRequest({
               action in the native harness.
             </p>
           )}
+          {event.nativeMethod === 'item/permissions/requestApproval' && (
+            <p>Permission scope is this turn.</p>
+          )}
+          {changes !== undefined && (
+            <section aria-label="Proposed file changes">
+              <ChangeDiff value={changes} />
+            </section>
+          )}
+          {content !== undefined && (
+            <section aria-label="Proposed content">
+              <ChangeDiff value={content} />
+            </section>
+          )}
           {Object.entries(details).map(
             ([name, value]) =>
               value != null && (
                 <div key={name}>
-                  <b>{name}</b>
+                  <b>{DetailLabels[name] ?? name}</b>
                   <pre className="whitespace-pre-wrap break-all">
                     {typeof value === 'string'
                       ? value
@@ -170,8 +236,14 @@ export function NativeRequest({
               <Button
                 key={optionId}
                 type="button"
-                disabled={busy || (reviewIncomplete && kind === 'allow_once')}
-                onClick={() => void send({ decision: { optionId } })}
+                data-option-id={optionId}
+                disabled={
+                  busy ||
+                  expired ||
+                  (reviewIncomplete &&
+                    (kind === 'allow_once' || kind === 'allow_always'))
+                }
+                onClick={decide}
               >
                 {kind === 'allow_once' ? 'Allow once' : 'Reject once'} · {name}
               </Button>
@@ -180,13 +252,16 @@ export function NativeRequest({
               <Button
                 key={decision}
                 type="button"
-                disabled={busy || (reviewIncomplete && decision === 'accept')}
-                onClick={() => void send({ decision })}
+                data-decision={decision}
+                disabled={
+                  busy || expired || (reviewIncomplete && decision === 'accept')
+                }
+                onClick={decide}
               >
                 {decision === 'accept' &&
                 event.nativeMethod === 'item/permissions/requestApproval'
                   ? 'Allow for this turn'
-                  : Labels[decision]}
+                  : (Labels[decision] ?? decision)}
               </Button>
             ))}
           </div>

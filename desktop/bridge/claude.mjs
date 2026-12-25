@@ -125,15 +125,36 @@ export function createClaudeAdapter(session, sendLine, publish, failSession, res
       publish(session, 'user_input_request', { ...common, questions });
       return;
     }
+    const { file_path, old_string, new_string, content, ...other } = input;
+    const edit = tool === 'Edit';
+    const write = tool === 'Write';
+    const file = edit || write;
+    const supported = file || ['Bash', 'Read', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Agent', 'Task'].includes(tool) ||
+      tool.startsWith('mcp__');
+    const reviewIncomplete = !supported || Buffer.byteLength(JSON.stringify(input)) > 64 * 1024 ||
+      (file && (typeof file_path !== 'string' || !file_path.trim() ||
+        (edit ? typeof old_string !== 'string' || typeof new_string !== 'string' : typeof content !== 'string'))) ||
+      (tool === 'Bash' && (typeof input.command !== 'string' || !input.command.trim()));
+    if (write) {
+      if (old_string !== undefined) other.old_string = old_string;
+      if (new_string !== undefined) other.new_string = new_string;
+    } else if (edit && content !== undefined) other.content = content;
+    const details = file ? {
+      changes: [{ path: file_path, kind: edit ? 'update' : 'Write or replace file',
+        oldText: edit ? old_string : undefined, newText: edit ? new_string : content }],
+      permissions: Object.keys(other).length ? other : undefined,
+    } : { permissions: input, ...(tool === 'Bash' && { cwd: session.root }) };
     session.pendingApprovals.set(requestId, {
       ...pending, kind: 'approval',
       respond(decision) {
-        if (decision === 'accept') respond(id, { behavior: 'allow', updatedInput: input });
+        if (decision === 'accept' && !reviewIncomplete) respond(id, { behavior: 'allow', updatedInput: input });
         else deny();
       },
     });
     publish(session, 'approval_request', {
-      ...common, params: { tool, permissions: input, availableDecisions: ['accept', 'decline'] },
+      ...common, itemId: request.tool_use_id,
+      params: { tool, reviewIncomplete, ...(!reviewIncomplete && details),
+        availableDecisions: reviewIncomplete ? ['decline'] : ['accept', 'decline'] },
     });
   }
 
