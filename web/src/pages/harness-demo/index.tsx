@@ -506,28 +506,36 @@ export default function HarnessDemo() {
       setConnecting(true);
       setConnectionError('');
       try {
-        const {
-          capability,
-          local,
-          workspaceAccess = local,
-        } = await request<{
+        const pairing = await request<{
           capability: string;
           local: boolean;
           workspaceAccess?: boolean;
         }>('/v1/bootstrap', {
-          credentials: ['localhost', '127.0.0.1', '[::1]'].includes(
-            window.location.hostname,
-          )
-            ? 'omit'
-            : 'include',
           method: 'POST',
+          credentials: 'omit',
           headers: lastCapability.current
             ? { Authorization: 'Bearer ' + lastCapability.current }
             : {},
           signal,
         });
+        const { capability, local, workspaceAccess = local } = pairing;
+        const headers = { Authorization: `Bearer ${capability}` };
+        // Only a bridge that granted workspace access can issue the LAN API cookie.
+        if (
+          pairing.workspaceAccess &&
+          !['localhost', '127.0.0.1', '[::1]'].includes(
+            window.location.hostname,
+          )
+        ) {
+          await request('/v1/bootstrap', {
+            method: 'POST',
+            credentials: 'include',
+            headers,
+            signal,
+          });
+        }
         const discovery = await request<Discovery>('/v1/providers', {
-          headers: { Authorization: `Bearer ${capability}` },
+          headers,
           signal,
         });
         if (controller.signal.aborted) return;
@@ -581,11 +589,13 @@ export default function HarnessDemo() {
         if (controller.signal.aborted) return;
         setBridge(undefined);
         setConnectionError(
-          cause instanceof TypeError || signal.aborted
-            ? `Cannot reach the bridge. Start it with RAGFLOW_BRIDGE_ALLOWED_ORIGINS=${window.location.origin} and try again.`
-            : cause instanceof Error
-              ? cause.message
-              : 'Bridge connection failed',
+          signal.aborted
+            ? 'Desktop pairing timed out. Reconnect and approve the request on the desktop.'
+            : cause instanceof TypeError
+              ? `Cannot reach the Desktop bridge at ${bridgeUrl}. Check that the paired dev launcher is running and the bridge port is reachable.`
+              : cause instanceof Error
+                ? cause.message
+                : 'Bridge connection failed',
         );
       } finally {
         if (!controller.signal.aborted) setConnecting(false);
@@ -1148,7 +1158,7 @@ export default function HarnessDemo() {
             {connecting
               ? 'Connecting to Desktop…'
               : connectionError ||
-                'Reconnect to a bridge with workspace access.'}
+                'This bridge only supports remote chat. Restart the dev launcher with the updated bridge to enable workspace access.'}
           </p>
           {!connecting && <Button onClick={reconnect}>Reconnect</Button>}
         </div>
@@ -2012,7 +2022,8 @@ export default function HarnessDemo() {
             <div style={{ display: view === 'memory' ? 'contents' : 'none' }}>
               {bridge && !bridge.workspaceAccess ? (
                 <div className="info-note">
-                  Reconnect to a bridge with workspace access.
+                  This bridge only supports remote chat. Restart the dev
+                  launcher with the updated bridge to enable workspace access.
                 </div>
               ) : (
                 <MemoMemory

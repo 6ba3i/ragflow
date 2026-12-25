@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const require = createRequire(new URL("../../web/package.json", import.meta.url));
 const { preview } = await import(pathToFileURL(require.resolve("vite")).href);
-const host = process.env.RAGFLOW_PREVIEW_HOST || "127.0.0.1";
+const host = process.env.RAGFLOW_PREVIEW_HOST || "0.0.0.0";
 const port = Number(process.env.RAGFLOW_PREVIEW_PORT || 15173);
 const bridgePort = Number(process.env.RAGFLOW_BRIDGE_PORT || 43174);
 const apiPort = Number(process.env.RAGFLOW_DESKTOP_API_PORT || 19380);

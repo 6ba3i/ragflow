@@ -40,7 +40,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	cfg := bridge.Config{
-		Host: env("RAGFLOW_BRIDGE_HOST", "127.0.0.1"), Port: port, APIPort: apiPort,
+		Host: env("RAGFLOW_BRIDGE_HOST", "0.0.0.0"), Port: port, APIPort: apiPort,
 		Home:     env("RAGFLOW_BRIDGE_HOME", filepath.Join(data, "ragflow-desktop-harness")),
 		Revision: env("RAGFLOW_HARNESS_REVISION", "unknown"),
 	}
