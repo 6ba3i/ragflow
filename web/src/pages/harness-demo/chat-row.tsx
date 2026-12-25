@@ -228,7 +228,9 @@ export default memo(function ChatRow({
       : undefined;
 
   return (
-    <div className="border-b border-border-default py-2 text-sm">
+    <div
+      className={`border-b border-border-default py-2 text-sm${event.agentId ? ' ml-4' : ''}`}
+    >
       <div className="flex min-w-0 items-start gap-2">
         <Icon
           size={15}

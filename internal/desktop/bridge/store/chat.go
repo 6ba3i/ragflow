@@ -221,6 +221,9 @@ func (r *Recorder) Record(event map[string]any, turnID string) bool {
 				if agent.Status == "" {
 					agent.Status = r.chat.Agents[i].Status
 				}
+				if agent.Activity == "" {
+					agent.Activity = r.chat.Agents[i].Activity
+				}
 				r.chat.Agents[i] = agent
 				return true
 			}

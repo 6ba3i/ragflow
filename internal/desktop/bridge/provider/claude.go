@@ -20,6 +20,7 @@ type claudeClient struct {
 	active      string
 	streamingID string
 	streamed    map[string]bool
+	agents      map[string]bool
 	hasText     bool
 	cancelled   bool
 	ready       bool
@@ -39,7 +40,7 @@ func startClaude(ctx context.Context, c Config) (Client, error) {
 	if nativeID == "" {
 		nativeID = opaqueID()
 	}
-	client := &claudeClient{config: c, selected: c.SavedModel, nativeID: nativeID, streamed: map[string]bool{}, pending: map[string]Event{}}
+	client := &claudeClient{config: c, selected: c.SavedModel, nativeID: nativeID, streamed: map[string]bool{}, agents: map[string]bool{}, pending: map[string]Event{}}
 	args := append([]string{}, c.Args...)
 	args = append(args, "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
 		"--include-partial-messages", "--permission-mode", "default", "--permission-prompt-tool", "stdio")
@@ -200,6 +201,7 @@ func (c *claudeClient) Send(_ context.Context, turnID, input string) error {
 	c.active, c.providerErr, c.streamingID = turnID, "", ""
 	c.cancelled, c.hasText = false, false
 	c.streamed = map[string]bool{}
+	c.agents = map[string]bool{}
 	c.mu.Unlock()
 	if err := c.p.write(Event{"type": "user", "message": Event{"role": "user", "content": input}}); err != nil {
 		return err
@@ -516,19 +518,52 @@ func (c *claudeClient) handle(message Event) {
 		}
 	} else if kind == "assistant" || kind == "user" {
 		body := object(message["message"])
+		parentAgentID := text(message["parent_tool_use_id"])
 		blocks := array(body["content"])
 		var textParts strings.Builder
 		for _, item := range blocks {
 			block := object(item)
 			switch block["type"] {
 			case "tool_use":
-				publish("tool_started", Event{"turnId": turn, "itemId": block["id"], "tool": block["name"], "status": "running"})
+				fields := Event{"turnId": turn, "itemId": block["id"], "tool": block["name"], "status": "running"}
+				if parentAgentID != "" {
+					fields["agentId"] = parentAgentID
+					publish("agent_update", Event{"turnId": turn, "agentId": parentAgentID, "status": "running", "activity": "Using " + text(block["name"])})
+				}
+				publish("tool_started", fields)
+				if contains([]any{"Agent", "Task"}, block["name"]) {
+					id := text(block["id"])
+					input := object(block["input"])
+					name, description := text(input["subagent_type"]), text(input["description"])
+					if name == "" {
+						name = "Claude subagent"
+					}
+					if len(description) > 2000 {
+						description = description[:2000]
+					}
+					c.agents[id] = true
+					activity := Event{"turnId": turn, "agentId": id, "parentAgentId": parentAgentID, "parentToolId": parentAgentID,
+						"name": name, "description": description, "status": "running"}
+					publish("agent_update", activity)
+				}
 			case "tool_result":
 				status := "completed"
 				if claudeTruthy(block["is_error"]) {
 					status = "failed"
 				}
-				publish("tool_update", Event{"turnId": turn, "itemId": block["tool_use_id"], "status": status})
+				id := text(block["tool_use_id"])
+				fields := Event{"turnId": turn, "itemId": id, "status": status}
+				if parentAgentID != "" {
+					fields["agentId"] = parentAgentID
+				}
+				publish("tool_update", fields)
+				if _, ok := c.agents[id]; ok {
+					agentStatus := "completed"
+					if status == "failed" {
+						agentStatus = "failed"
+					}
+					publish("agent_update", Event{"turnId": turn, "agentId": id, "status": agentStatus})
+				}
 			case "text":
 				textParts.WriteString(text(block["text"]))
 			}
