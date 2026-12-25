@@ -29,6 +29,8 @@ export type NativeRequestEvent = {
     locations?: unknown;
     content?: unknown;
     reviewIncomplete?: boolean;
+    capturePaths?: string[];
+    saveChanges?: boolean;
     scope?: unknown;
   };
   questions?: {
@@ -91,6 +93,7 @@ export function NativeRequest({
     try {
       await respond(questions ? 'user-input' : 'approval', {
         requestId,
+        ...(!questions && params?.capturePaths?.length && { capture: true }),
         ...response,
       });
     } catch (cause) {
@@ -132,6 +135,8 @@ export function NativeRequest({
     reviewIncomplete,
     changes,
     content,
+    capturePaths,
+    saveChanges,
     ...details
   } = params ?? {};
   return (
@@ -207,6 +212,22 @@ export function NativeRequest({
           )}
           {event.nativeMethod === 'item/permissions/requestApproval' && (
             <p>Permission scope is this turn.</p>
+          )}
+          {!!capturePaths?.length && (
+            <div className="space-y-1">
+              <p>
+                If you approve, Changes will compare these files before and
+                after the action.{' '}
+                {saveChanges
+                  ? 'Text up to 32 KiB per file may be saved with this chat.'
+                  : 'The comparison is available only during this session and briefly after it ends.'}
+              </p>
+              {capturePaths.map((path) => (
+                <p key={path} className="break-all">
+                  {path}
+                </p>
+              ))}
+            </div>
           )}
           {changes !== undefined && (
             <section aria-label="Proposed file changes">

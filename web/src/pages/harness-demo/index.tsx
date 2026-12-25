@@ -1334,10 +1334,11 @@ export default function HarnessDemo() {
                             </div>
                           </div>
                         </div>
-                        {bridge?.local && reviewId && (
+                        {bridge?.local && (reviewId || savedChat) && (
                           <Changes
-                            key={reviewId}
+                            key={reviewId || chatId}
                             sessionId={reviewId}
+                            chatId={savedChat ? chatId : ''}
                             bridgeRequest={bridgeRequest}
                           />
                         )}
