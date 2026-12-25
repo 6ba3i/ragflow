@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -491,7 +492,7 @@ func (a *codex) userInput(id any, params map[string]any) {
 		for _, question := range questions {
 			q := object(question)
 			answer := text(values[text(q["id"])])
-			if answer == "" {
+			if strings.TrimSpace(answer) == "" {
 				return errors.New("invalid or missing answer")
 			}
 			options := array(q["options"])

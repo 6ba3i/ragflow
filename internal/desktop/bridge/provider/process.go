@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -24,11 +25,11 @@ type Event = map[string]any
 
 type Config struct {
 	Provider, Executable, Root, Temp, ResumeID, SavedModel string
-	Args                                                []string
-	Persist                                             bool
-	MCP                                                 map[string]any
-	Emit                                                func(Event)
-	Fail                                                func(error)
+	Args                                                   []string
+	Persist                                                bool
+	MCP                                                    map[string]any
+	Emit                                                   func(Event)
+	Fail                                                   func(error)
 }
 
 type Client interface {
@@ -57,7 +58,7 @@ func (e *protocolError) Error() string { return e.Message }
 type process struct {
 	cmd       *exec.Cmd
 	input     io.WriteCloser
-	writeMu   sync.Mutex
+	writes    chan struct{}
 	mu        sync.Mutex
 	requests  map[string]chan response
 	nextID    int
@@ -70,6 +71,9 @@ type process struct {
 }
 
 func launch(ctx context.Context, c Config, args []string, handle func(map[string]any), onExit func(error)) (*process, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !filepath.IsAbs(c.Executable) {
 		return nil, errors.New("configure an executable absolute path for this provider")
 	}
@@ -98,7 +102,7 @@ func launch(ctx context.Context, c Config, args []string, handle func(map[string
 		return nil, err
 	}
 	cmd.Stdout, cmd.Stderr = outputWriter, diagnosticWriter
-	p := &process{cmd: cmd, input: input, requests: map[string]chan response{}, done: make(chan struct{}), handle: handle, fail: c.Fail}
+	p := &process{cmd: cmd, input: input, requests: map[string]chan response{}, done: make(chan struct{}), writes: make(chan struct{}, 1), handle: handle, fail: c.Fail}
 	if err := cmd.Start(); err != nil {
 		input.Close()
 		output.Close()
@@ -134,6 +138,7 @@ func launch(ctx context.Context, c Config, args []string, handle func(map[string
 	}()
 	go func() {
 		err := cmd.Wait()
+		terminateProcess(cmd, true)
 		drained := make(chan struct{})
 		go func() { readers.Wait(); close(drained) }()
 		select {
@@ -230,6 +235,12 @@ func (p *process) deliver(id string, result, failure map[string]any) {
 }
 
 func (p *process) write(message map[string]any) error {
+	return p.writeContext(context.Background(), message)
+}
+
+func (p *process) writeContext(ctx context.Context, message map[string]any) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	line, err := json.Marshal(message)
 	if err != nil {
 		return err
@@ -237,8 +248,26 @@ func (p *process) write(message map[string]any) error {
 	if len(line)+1 > frameLimit {
 		return errors.New("protocol frame limit exceeded")
 	}
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
+	select {
+	case p.writes <- struct{}{}:
+		defer func() { <-p.writes }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.done:
+		return errors.New("harness stopped")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	if until, ok := ctx.Deadline(); ok && until.Before(deadline) {
+		deadline = until
+	}
+	if input, ok := p.input.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		if err := input.SetWriteDeadline(deadline); err != nil {
+			return errors.New("provider input deadline could not be enforced")
+		}
+	}
 	_, err = p.input.Write(append(line, '\n'))
 	if err != nil {
 		return errors.New("provider input closed")
@@ -263,7 +292,7 @@ func (p *process) request(ctx context.Context, method string, params map[string]
 	p.requests[id] = waiting
 	p.mu.Unlock()
 	defer func() { p.mu.Lock(); delete(p.requests, id); p.mu.Unlock() }()
-	if err := p.write(message); err != nil {
+	if err := p.writeContext(ctx, message); err != nil {
 		return nil, err
 	}
 	select {
@@ -365,10 +394,10 @@ func Recovery(err error) string {
 }
 
 func object(value any) map[string]any { result, _ := value.(map[string]any); return result }
-func array(value any) []any          { result, _ := value.([]any); return result }
-func text(value any) string          { result, _ := value.(string); return result }
-func truth(value any) bool           { result, _ := value.(bool); return result }
-func idKey(value any) string         { return fmt.Sprint(value) }
+func array(value any) []any           { result, _ := value.([]any); return result }
+func text(value any) string           { result, _ := value.(string); return result }
+func truth(value any) bool            { result, _ := value.(bool); return result }
+func idKey(value any) string          { return fmt.Sprint(value) }
 func opaqueID() string {
 	var bytes [16]byte
 	if _, err := rand.Read(bytes[:]); err != nil {
@@ -386,7 +415,7 @@ func bounded(value any, limit int) bool {
 
 func contains(values []any, target any) bool {
 	for _, value := range values {
-		if value == target {
+		if reflect.DeepEqual(value, target) {
 			return true
 		}
 	}
