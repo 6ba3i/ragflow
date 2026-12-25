@@ -457,7 +457,8 @@ function savedContext(messages) {
   const rows = [];
   let bytes = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
-    const { role, text } = messages[i];
+    const { role, text, status } = messages[i];
+    if (status) continue;
     const row = JSON.stringify({role, text});
     if (bytes + Buffer.byteLength(row) > 32000) {
       if (!rows.length) rows.push(JSON.stringify({role, text: text.slice(-4000)}));
@@ -466,7 +467,7 @@ function savedContext(messages) {
     rows.unshift(row);
     bytes += Buffer.byteLength(row);
   }
-  return { text: rows.join('\n'), truncated: false };
+  if (rows.length) return { text: rows.join('\n'), truncated: false };
 }
 
 async function createSession({provider, memoryIds = [], datasetIds = [], saveChat = false}, owner, chat) {
@@ -687,10 +688,19 @@ async function handle(req, res) {
         }
       }
       if (req.method === 'POST' && parts[3] === 'compile') {
-        const chat = await chats.get(parts[2]);
+        const id = parts[2];
+        const active = openChats.get(id);
+        const saving = active?.saving;
+        await saving;
+        const chat = await chats.get(id);
+        if (openChats.get(id) !== active || active === null || active?.turn || active?.stopping ||
+            active?.saveError || active?.selecting || active?.saving !== saving) {
+          return json(res, 409, { error: 'Wait for this chat to finish saving before copying it.' });
+        }
         if (!currentDevice(req)) return rejectBoundary(res);
-        const { path, skipped, reason } = await memory.compile(chat);
-        return json(res, 200, { path, skipped, reason });
+        const messages = chat.messages.filter(message => !message.status);
+        const { path, skipped, reason, warning } = await memory.compile({ ...chat, messages });
+        return json(res, 200, { path, skipped, reason, warning, omitted: chat.messages.length - messages.length });
       }
       return json(res, 404, { error: 'Unknown chat action' });
     } catch (error) {

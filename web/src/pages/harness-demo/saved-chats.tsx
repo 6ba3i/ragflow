@@ -14,15 +14,17 @@ export type Entry = {
 export type Chat = {
   provider: ProviderName;
   sessionId?: string;
-  messages: { id: string; role: string; text: string }[];
+  messages: { id: string; role: string; text: string; status?: string }[];
 };
 
 export default function CopyTranscript({
   request,
   id,
+  disabled,
   onCompiled,
 }: {
   id: string;
+  disabled: boolean;
   request: <T>(path: string, init?: RequestInit) => Promise<T>;
   onCompiled: () => void;
 }) {
@@ -36,11 +38,19 @@ export default function CopyTranscript({
         path: string;
         skipped?: boolean;
         reason?: string;
+        warning?: string;
+        omitted?: number;
       }>('/v1/chats/' + id + '/compile', { method: 'POST' });
       setStatus(
         result.skipped
           ? 'Skipped · ' + result.reason
-          : 'Saved in Memory · ' + result.path,
+          : [
+              `Saved in Memory · ${result.path}`,
+              result.omitted ? 'Incomplete turns omitted.' : '',
+              result.warning,
+            ]
+              .filter(Boolean)
+              .join(' '),
       );
       if (!result.skipped) onCompiled();
     } catch (cause) {
@@ -53,10 +63,14 @@ export default function CopyTranscript({
   }
   return (
     <>
-      <Button className="btn ghost sm" disabled={busy} onClick={compile}>
+      <Button
+        className="btn ghost sm"
+        disabled={busy || disabled}
+        onClick={compile}
+      >
         Copy transcript to Memory
       </Button>
-      {status && (
+      {status && !disabled && (
         <span className="view-sub break-words" role="status">
           {status}
         </span>

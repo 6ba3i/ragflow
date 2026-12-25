@@ -552,9 +552,10 @@ export default function HarnessDemo() {
           );
         }
         setEvents(
-          chat.messages.map(({ id, role, text }) => ({
+          chat.messages.map(({ id, role, text, status }) => ({
             id,
             text,
+            status,
             type: role === 'user' ? 'user_message' : 'assistant_message',
           })),
         );
@@ -897,8 +898,11 @@ export default function HarnessDemo() {
                         </div>
                         {savedChat && !unsaved && (
                           <CopyTranscript
-                            key={chatId}
+                            key={chatId + ':' + historyVersion}
                             id={chatId}
+                            disabled={
+                              working || !!streamError || turnActive || sending
+                            }
                             request={bridgeRequest}
                             onCompiled={() => setMemoryRefresh((n) => n + 1)}
                           />
@@ -948,12 +952,20 @@ export default function HarnessDemo() {
                                   <p className="whitespace-pre-wrap break-words">
                                     {event.text}
                                   </p>
+                                  {event.status && (
+                                    <small>
+                                      Partial reply · {event.status}
+                                    </small>
+                                  )}
                                 </div>
                               </div>
                             ) : event.type === 'user_message' ? (
                               <div className="msg msg-user" key={event.id}>
                                 <div className="bubble-user">
                                   {eventText(event)}
+                                  {event.status && (
+                                    <div>Incomplete turn · {event.status}</div>
+                                  )}
                                 </div>
                               </div>
                             ) : event.error ? (
