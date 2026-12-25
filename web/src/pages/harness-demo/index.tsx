@@ -35,6 +35,7 @@ import { Input } from '@/components/ui/input';
 import { Routes } from '@/routes-base';
 import { NativeRequest, type NativeRequestEvent } from './native-request';
 import { ApprovalDelegation, ApprovalInbox } from './approval-devices';
+import Changes from './changes';
 import './styles.css';
 
 type Provider = {
@@ -384,6 +385,15 @@ export default function HarnessDemo() {
   const [session, setSession] = useState<{ id: string; capability: string }>();
   const sessionId = session?.capability === capability ? session.id : '';
   const [chatId, setChatId] = useState('');
+  const [reviewId, setReviewId] = useState('');
+  useEffect(() => {
+    if (sessionId) {
+      setReviewId(sessionId);
+      return;
+    }
+    const timeout = setTimeout(() => setReviewId(''), 60_000);
+    return () => clearTimeout(timeout);
+  }, [sessionId]);
   const [events, setEvents] = useState<BridgeEvent[]>([]);
   const [showEarlier, setShowEarlier] = useState(false);
   const firstVisible = showEarlier ? 0 : Math.max(0, events.length - 200);
@@ -790,6 +800,7 @@ export default function HarnessDemo() {
             );
           }
           rememberAttachment(chat.sessionId, chat.attachKey);
+          setReviewId(chat.sessionId ?? '');
           setEvents(transcriptRows(chat));
           setSelectedProvider(chat.provider);
           setChatId(chat.chatId ?? target.id);
@@ -1264,6 +1275,13 @@ export default function HarnessDemo() {
                             </div>
                           </div>
                         </div>
+                        {bridge?.local && reviewId && (
+                          <Changes
+                            key={reviewId}
+                            sessionId={reviewId}
+                            bridgeRequest={bridgeRequest}
+                          />
+                        )}
                         {savedChat && !unsaved && (
                           <CopyTranscript
                             key={chatId + ':' + historyVersion}

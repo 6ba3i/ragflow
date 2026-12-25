@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { captureWorkspace, workspaceChanges } from './changes.mjs';
 import { createApprovalDelegation } from './delegation.mjs';
 import { startCompanion } from './companion.mjs';
 import { once } from 'node:events';
@@ -65,6 +66,14 @@ const PROVIDERS = ['codex', 'codebuddy', 'dsh', 'claude'];
 const sessions = new Map();
 const devices = new Map();
 const openChats = new Map();
+const closedChanges = new Map();
+
+async function compareWorkspace(session) {
+  if (!session.baseline) return;
+  session.scan ??= captureWorkspace(session.root).then(after => workspaceChanges(session.baseline, after))
+    .catch(() => undefined).finally(() => { session.scan = null; });
+  return session.scan;
+}
 const delegation = createApprovalDelegation({devices, sessions});
 let companion;
 
@@ -437,6 +446,16 @@ async function finishSession(session, reason, code = null, signal = null) {
   clearTimeout(session.startTimer);
   clearTimeout(session.orphanTimer);
   session.adapter.close();
+  if (session.baseline && !stopping && devices.has(session.owner.id)) {
+    await session.scan;
+    const report = await compareWorkspace(session);
+    if (report) {
+      if (closedChanges.size >= 32) closedChanges.delete(closedChanges.keys().next().value);
+      closedChanges.set(session.id, { owner: session.owner, report });
+      setTimeout(() => closedChanges.delete(session.id), 60_000).unref();
+    }
+    session.baseline = undefined;
+  }
   // Retain output files the harness created in the working directory.
   const cleanup = rm(session.tmp, { recursive: true, force: true })
     .then(() => rmdir(session.root))
@@ -657,6 +676,9 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
   session.root = path.join(BRIDGE_HOME, session.chatId ?? opaqueId('run'));
   await mkdir(session.root, { recursive: true, mode: 0o700 });
   if (!(await lstat(session.root)).isDirectory()) throw new Error('Invalid chat directory');
+  if (owner.local && process.platform === 'linux') {
+    session.baseline = await captureWorkspace(session.root).catch(() => undefined);
+  }
   const { env, tmp } = sessionEnvironment(session);
   await mkdir(tmp, { mode: 0o700 });
   if (stopping || !devices.has(owner.id) || sessions.size >= 32) {
@@ -929,6 +951,16 @@ async function handle(req, res) {
   }
   if (parts[1] !== 'sessions') return json(res, 404, { error: 'route not found' });
   const sessionId = parts[2];
+  if (req.method === 'GET' && parts.length === 4 && parts[3] === 'changes' && device.local) {
+    const closed = closedChanges.get(sessionId);
+    if (closed?.owner === device) return json(res, 200, closed.report);
+    const active = safeSession(sessionId, device, res);
+    if (!active) return;
+    const report = await compareWorkspace(active);
+    if (active.owner !== currentDevice(req)) return rejectBoundary(res);
+    if (!report) return json(res, 409, {error: 'Workspace comparison unavailable or expired.'});
+    return json(res, 200, report);
+  }
   const session = safeSession(sessionId, device, res);
   if (!session) return;
   if (parts[3] === 'approval-device' && parts.length === 4) {
