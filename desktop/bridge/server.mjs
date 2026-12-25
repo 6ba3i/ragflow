@@ -289,7 +289,6 @@ function publish(session, type, data = {}) {
   if (type === 'turn_completed' || type === 'terminal') {
     clearTimeout(session.cancelTimer);
     session.cancelTimer = null;
-    session.turn = null;
   }
   if (type === 'turn_completed' || type === 'terminal' || type === 'cancel_requested') {
     for (const [requestId, pending] of session.pendingApprovals) {
@@ -298,7 +297,9 @@ function publish(session, type, data = {}) {
       if (type === 'cancel_requested') {
         try { pending.deny(); } catch { failSession(session, 'Could not cancel the pending request'); }
       }
+      if (type !== 'terminal') publish(session, 'request_resolved', { requestId, kind: pending.kind, status: 'cancelled' });
     }
+    if (type !== 'cancel_requested') session.turn = null;
   }
   if (type === 'approval_request' || type === 'user_input_request') {
     const pending = session.pendingApprovals.get(data.requestId);

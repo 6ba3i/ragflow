@@ -178,7 +178,7 @@ export function createClaudeAdapter(session, sendLine, publish, failSession, res
         if (pending.nativeId !== request_id) continue;
         clearTimeout(pending.timer);
         session.pendingApprovals.delete(requestId);
-        publish(session, 'request_resolved', { requestId, status: 'cancelled' });
+        publish(session, 'request_resolved', { requestId, kind: pending.kind, status: 'cancelled' });
       }
       return true;
     }

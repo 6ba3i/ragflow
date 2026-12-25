@@ -71,7 +71,7 @@ function reviewTool(tool) {
       details.reason = 'Replace one matching occurrence';
       details.content = [{ type: 'diff', path: filePath, oldText: input.old_str, newText: input.new_str ?? '' }];
     }
-    details.reviewIncomplete = !details.content ||
+    details.reviewIncomplete = !['create', 'str_replace'].includes(input.command) || !details.content ||
       !keysAllowed(['command', 'path', 'file_text', 'old_str', 'new_str', 'insert_line', 'view_range']) ||
       (input.insert_line != null || input.view_range != null);
   }
@@ -113,7 +113,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       clearTimeout(pending.timer);
       session.pendingApprovals.delete(requestId);
       pending.deny();
-      publish(session, 'request_resolved', { requestId, status: 'expired' });
+      publish(session, 'request_resolved', { requestId, kind: pending.kind, itemId, status: 'expired' });
     }
   }
 
@@ -126,6 +126,10 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       if (Object.hasOwn(update, key)) fields[key] = update[key];
     }
     const merged = { ...previous?.tool, ...fields };
+    if ('rawInput' in fields && JSON.stringify(fields.rawInput) !== JSON.stringify(previous?.tool.rawInput)) {
+      if (!('content' in fields)) delete merged.content;
+      if (!('locations' in fields)) delete merged.locations;
+    }
     if (['completed', 'failed'].includes(merged.status)) {
       forgetTool(itemId);
       return;
@@ -144,11 +148,15 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
     }
     const requestId = randomUUID();
     const itemId = params.toolCall?.toolCallId;
-    if (!tools.has(itemId) && params.toolCall) rememberTool(params.toolCall);
+    if (params.toolCall) rememberTool(params.toolCall);
     const proposal = tools.get(itemId);
     const sameTurn = proposal && proposal.turnId === active && proposal.bounded &&
       Date.now() - proposal.receivedAt < 10 * 60_000;
     const tool = { ...(sameTurn && proposal.tool), ...params.toolCall };
+    const nativeName = params.toolCall?._meta?.['codebuddy.ai/toolName'];
+    if (provider === 'codebuddy' && typeof nativeName === 'string' && nativeName.length < 100) {
+      tool.title = nativeName;
+    }
     const details = reviewTool(tool);
     if (details.command && !details.cwd) details.cwd = session.root;
     if (!sameTurn || ['completed', 'failed'].includes(tool.status)) details.reviewIncomplete = true;

@@ -23,7 +23,7 @@ export function ChangeDiff({ value }: { value: unknown }) {
             : undefined;
         const inferredKind =
           change.oldText === null && typeof change.newText === 'string'
-            ? 'add'
+            ? 'Write or replace file'
             : change.newText === null && typeof change.oldText === 'string'
               ? 'delete'
               : undefined;
