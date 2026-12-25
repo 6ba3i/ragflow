@@ -96,7 +96,7 @@ func (s *session) answer(d *device, kind, id string, value any, capture bool) er
 	}
 	var before *changes.Snapshot
 	targets := s.targets[id]
-	if status == "approved" && capture && d.local && d == s.owner && targets != nil && len(targets.Paths()) > 0 {
+	if status == "approved" && capture && d.workspace && d == s.owner && targets != nil && len(targets.Paths()) > 0 {
 		s.mu.Unlock()
 		before = targets.Capture()
 		s.mu.Lock()

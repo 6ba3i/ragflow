@@ -17,7 +17,8 @@ import (
 
 type device struct {
 	id, address, origin, capability string
-	local, approvalOnly             bool
+	local, workspace, approvalOnly  bool
+	apiTicket                       string
 	expires                         time.Time
 	timer                           *time.Timer
 }
@@ -56,14 +57,11 @@ func (b *deviceRegistry) boundary(r *http.Request) bool {
 	hosts := os.Getenv("RAGFLOW_BRIDGE_ALLOWED_HOSTS")
 	origins := os.Getenv("RAGFLOW_BRIDGE_ALLOWED_ORIGINS")
 	port := strconv.Itoa(b.cfg.Port)
-	uiPort := os.Getenv("RAGFLOW_DEV_UI_PORT")
-	if uiPort == "" {
-		uiPort = "15173"
-	}
+	uiPort := desktopUIPort()
 	if b.cfg.Host == "0.0.0.0" {
 		name := local
-		if local == "127.0.0.1" && r.Host == "localhost:"+port {
-			name = "localhost"
+		if local == "127.0.0.1" && (r.Host == "localhost:"+port || r.Host == "0.0.0.0:"+port) {
+			name, _, _ = net.SplitHostPort(r.Host)
 		}
 		if hosts == "" {
 			hosts = name + ":" + port
@@ -84,8 +82,19 @@ func (b *deviceRegistry) boundary(r *http.Request) bool {
 	return listed(r.Host, hosts) && listed(r.Header.Get("Origin"), origins)
 }
 
+func desktopUIPort() string {
+	if port := os.Getenv("RAGFLOW_DEV_UI_PORT"); port != "" {
+		return port
+	}
+	return "15173"
+}
+
+func (b *deviceRegistry) pairedDevelopment() bool {
+	return b.cfg.Origin == "" && b.cfg.Host == "0.0.0.0"
+}
+
 func (b *deviceRegistry) registerDevice(r *http.Request, approvalOnly bool) *device {
-	remote, _ := socketAddresses(r)
+	remote, local := socketAddresses(r)
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {
 		panic(err)
@@ -93,8 +102,13 @@ func (b *deviceRegistry) registerDevice(r *http.Request, approvalOnly bool) *dev
 	d := &device{
 		id: opaque("device"), address: remote, origin: r.Header.Get("Origin"),
 		approvalOnly: approvalOnly,
-		local:        !approvalOnly && (remote == "127.0.0.1" || remote == "::1"),
+		local:        !approvalOnly && (remote == "127.0.0.1" || remote == "::1" || (remote != "" && remote == local)),
 		expires:      time.Now().Add(8 * time.Hour),
+	}
+	d.workspace = d.local
+	if !approvalOnly && b.pairedDevelopment() {
+		d.workspace = true
+		d.apiTicket = opaque("api")
 	}
 	d.capability = d.id + "." + base64.RawURLEncoding.EncodeToString(secret)
 	b.deviceMu.Lock()
@@ -175,6 +189,9 @@ func (b *deviceRegistry) allowRemoteBrowser(w http.ResponseWriter, r *http.Reque
 		b.deviceMu.Unlock()
 	}()
 	text := "Allow " + remote + " to run your signed-in harnesses and respond to their permission requests for up to 8 hours?"
+	if b.pairedDevelopment() {
+		text = "Allow " + remote + " full access to RAGFlow Desktop for up to 8 hours? This includes running signed-in agents, approving actions, reading and changing chats, files, knowledge bases, models and settings. Only approve a trusted device and network."
+	}
 	if approvalOnly {
 		text = "Pair " + remote + " for approvals only for up to 8 hours? Select a live chat separately to share its proposed actions."
 	}
@@ -193,6 +210,7 @@ func (b *deviceRegistry) authorize(w http.ResponseWriter, r *http.Request) *devi
 	if b.boundary(r) {
 		w.Header().Set("Access-Control-Allow-Origin", r.Header.Get("Origin"))
 		w.Header().Set("Vary", "Origin")
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 	}
@@ -221,7 +239,15 @@ func (b *deviceRegistry) authorize(w http.ResponseWriter, r *http.Request) *devi
 			}
 			d = b.registerDevice(r, false)
 		}
-		writeJSON(w, http.StatusOK, object{"capability": d.capability, "local": d.local})
+		if d.apiTicket != "" {
+			for _, path := range []string{"/api", "/v1"} {
+				http.SetCookie(w, &http.Cookie{
+					Name: "ragflow_dev_" + desktopUIPort(), Value: d.id + "." + d.apiTicket,
+					HttpOnly: true, SameSite: http.SameSiteStrictMode, Path: path, Expires: d.expires,
+				})
+			}
+		}
+		writeJSON(w, http.StatusOK, object{"capability": d.capability, "local": d.local, "workspaceAccess": d.workspace})
 		return nil
 	}
 	if d == nil {
@@ -230,8 +256,24 @@ func (b *deviceRegistry) authorize(w http.ResponseWriter, r *http.Request) *devi
 	return d
 }
 
+// Vite checks each Desktop API request against the live pairing. Its ticket
+// cannot be used as a bridge capability or by an approval-only companion.
+func (b *deviceRegistry) checkWorkspace(w http.ResponseWriter, r *http.Request) {
+	peer, _ := socketAddresses(r)
+	if b.pairedDevelopment() && peer == "127.0.0.1" && r.Method == http.MethodPost {
+		id, ticket, ok := strings.Cut(r.Header.Get("X-Desktop-Ticket"), ".")
+		d := b.lookup(id)
+		if ok && b.valid(d) && d.workspace && d.apiTicket != "" && secureEqual(ticket, d.apiTicket) &&
+			d.address == r.Header.Get("X-Desktop-Address") && d.origin == r.Header.Get("X-Desktop-Origin") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusForbidden)
+}
+
 func (b *deviceRegistry) handleDevices(w http.ResponseWriter, r *http.Request, d *device) {
-	if !d.local {
+	if !d.workspace {
 		fail(w, http.StatusForbidden, "bridge boundary rejected")
 		return
 	}
@@ -239,7 +281,7 @@ func (b *deviceRegistry) handleDevices(w http.ResponseWriter, r *http.Request, d
 		items := []object{}
 		b.deviceMu.Lock()
 		for _, remote := range b.devices {
-			if !remote.local {
+			if !remote.local && remote != d {
 				items = append(items, object{"id": remote.id, "address": remote.address,
 					"expires": remote.expires.UnixMilli(), "approvalOnly": remote.approvalOnly})
 			}
@@ -250,7 +292,7 @@ func (b *deviceRegistry) handleDevices(w http.ResponseWriter, r *http.Request, d
 	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	if r.Method == http.MethodDelete && len(parts) == 3 {
-		if target := b.lookup(parts[2]); target != nil && !target.local {
+		if target := b.lookup(parts[2]); target != nil && !target.local && target != d {
 			b.revokeDevice(target)
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusNoContent)

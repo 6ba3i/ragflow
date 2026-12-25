@@ -11,6 +11,10 @@ import (
 )
 
 func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/dev/workspace" {
+		b.checkWorkspace(w, r)
+		return
+	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	if r.Method == "POST" && mcpSessionPath.MatchString(r.URL.Path) {
 		b.handleMCP(w, r, parts[2])
@@ -37,8 +41,8 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.handleChats(w, r, d, parts)
 		return
 	case "memory":
-		if !d.local {
-			fail(w, 403, "Local desktop required")
+		if !d.workspace {
+			fail(w, 403, "Workspace access required")
 			return
 		}
 		b.memory.ServeHTTP(w, r)
@@ -97,8 +101,8 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (b *Bridge) reattach(w http.ResponseWriter, r *http.Request, d *device) {
 	var body struct{ SessionID, AttachKey string }
-	if !d.local {
-		fail(w, 403, "Local desktop required")
+	if !d.workspace {
+		fail(w, 403, "Workspace access required")
 		return
 	}
 	if decode(r, &body) != nil {
@@ -109,7 +113,7 @@ func (b *Bridge) reattach(w http.ResponseWriter, r *http.Request, d *device) {
 	if s != nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if !s.stopping && s.owner.local && s.attachKey != "" && secureEqual(body.AttachKey, s.attachKey) && s.owner.origin == d.origin && s.owner.address == d.address && b.valid(s.owner) && b.valid(d) && s.events.available(0) == 200 {
+		if !s.stopping && s.owner.workspace && s.attachKey != "" && secureEqual(body.AttachKey, s.attachKey) && s.owner.origin == d.origin && s.owner.address == d.address && b.valid(s.owner) && b.valid(d) && s.events.available(0) == 200 {
 			if s.streams > 0 {
 				fail(w, 425, "The previous window is still attached.")
 				return
@@ -182,9 +186,9 @@ func (s *session) handle(w http.ResponseWriter, r *http.Request, d *device, path
 		s.stream(w, r, d)
 	case "GET changes":
 		s.mu.Lock()
-		if !d.local || s.owner != d || s.activity == nil {
+		if !d.workspace || s.owner != d || s.activity == nil {
 			s.mu.Unlock()
-			fail(w, 403, "Local desktop required")
+			fail(w, 403, "Workspace access required")
 			return
 		}
 		report := s.report()
@@ -283,7 +287,7 @@ func (b *Bridge) handleMCP(w http.ResponseWriter, r *http.Request, id string) {
 	session.mu.Lock()
 	scoped, owner, stopping := session.scope, session.owner, session.stopping
 	session.mu.Unlock()
-	if scoped == nil || owner == nil || !owner.local || stopping || scoped.ctx.Err() != nil ||
+	if scoped == nil || owner == nil || !owner.workspace || stopping || scoped.ctx.Err() != nil ||
 		!b.valid(owner) || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+scoped.capability)) != 1 {
 		fail(w, http.StatusForbidden, "Bridge access denied")
 		return

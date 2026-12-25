@@ -86,16 +86,16 @@ func (b *Bridge) handleGrant(w http.ResponseWriter, r *http.Request, s *session,
 		}
 	}
 	s.mu.Lock()
-	if !b.valid(d) || !d.local || d.approvalOnly || s.owner != d || s.stopping {
+	if !b.valid(d) || !d.workspace || d.approvalOnly || s.owner != d || s.stopping {
 		s.mu.Unlock()
-		fail(w, http.StatusForbidden, "Only the local chat owner can delegate approvals")
+		fail(w, http.StatusForbidden, "Only the chat owner can delegate approvals")
 		return
 	}
 	if r.Method == http.MethodPut {
 		var target *device
 		if *payload.DeviceID != "" {
 			target = b.lookup(*payload.DeviceID)
-			if !b.valid(target) || target.local {
+			if !b.valid(target) || target.local || target == d {
 				s.mu.Unlock()
 				fail(w, http.StatusBadRequest, "Select a currently paired remote device")
 				return

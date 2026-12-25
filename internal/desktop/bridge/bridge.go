@@ -148,7 +148,7 @@ func (b *Bridge) discovery(ctx context.Context, d *device) object {
 	for _, name := range providers {
 		c := b.commands[name]
 		row := object{"provider": name, "configured": c.executable != "", "available": c.available()}
-		if name == "dsh" && d.local && c.available() {
+		if name == "dsh" && d.workspace && c.available() {
 			if warning := c.dshWarning(ctx); warning != "" {
 				row["warning"] = warning
 			}
@@ -156,7 +156,7 @@ func (b *Bridge) discovery(ctx context.Context, d *device) object {
 		rows = append(rows, row)
 	}
 	result := object{"providers": rows, "deviceLabel": d.id[len(d.id)-8:]}
-	if d.local {
+	if d.workspace {
 		result["build"] = object{"version": b.cfg.Version, "revision": b.cfg.Revision}
 		result["workspace"] = b.workspace
 		if b.companionOrigin != "" {

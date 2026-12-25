@@ -13,7 +13,7 @@ import (
 var savedChatID = regexp.MustCompile(`^session_[a-f0-9]{24}$`)
 
 func (b *Bridge) handleChats(w http.ResponseWriter, r *http.Request, d *device, parts []string) {
-	if !d.local || !b.valid(d) {
+	if !d.workspace || !b.valid(d) {
 		fail(w, http.StatusForbidden, "Bridge access denied")
 		return
 	}

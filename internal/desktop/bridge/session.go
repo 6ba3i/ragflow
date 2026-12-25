@@ -66,8 +66,8 @@ func (b *Bridge) open(d *device, opts sessionOptions, chat *store.Chat, fork boo
 		return nil, errors.New("provider unavailable")
 	}
 	scoped := len(opts.MemoryIDs)+len(opts.DatasetIDs) > 0
-	if (opts.SaveChat || scoped) && !d.local {
-		return nil, errors.New("local desktop required")
+	if (opts.SaveChat || scoped) && !d.workspace {
+		return nil, errors.New("workspace access required")
 	}
 	if scoped && b.cfg.Host != "127.0.0.1" && b.cfg.Host != "localhost" && b.cfg.Host != "0.0.0.0" {
 		return nil, errors.New("session context requires a local bridge")
@@ -124,7 +124,7 @@ func (b *Bridge) open(d *device, opts sessionOptions, chat *store.Chat, fork boo
 	if info, err := os.Lstat(s.root); err != nil || !info.IsDir() {
 		return nil, errors.New("invalid chat directory")
 	}
-	if d.local {
+	if d.workspace {
 		var raw json.RawMessage
 		if chat != nil {
 			raw = chat.Changes
@@ -177,7 +177,7 @@ func (s *session) attachment() object {
 	if s.prior == nil {
 		result["messages"] = []store.Message{}
 	}
-	if s.owner.local {
+	if s.owner.workspace {
 		var key [32]byte
 		rand.Read(key[:])
 		s.attachKey = base64.RawURLEncoding.EncodeToString(key[:])
