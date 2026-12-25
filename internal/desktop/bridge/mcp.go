@@ -33,13 +33,15 @@ var (
 )
 
 type scope struct {
-	ctx        context.Context
-	memory     *store.Memory
-	pages      []string
-	datasets   []string
-	endpoint   string
-	capability string
-	apiPort    int
+	ctx          context.Context
+	memory       *store.Memory
+	pages        []string
+	datasets     []string
+	endpoint     string
+	capability   string
+	apiPort      int
+	toolsPolicy  func() memoryToolPolicy
+	toolsService memoryToolService
 }
 
 func newScope(ctx context.Context, memory *store.Memory, pages, datasets []string, port, apiPort int, sessionID string) (*scope, error) {
@@ -101,20 +103,19 @@ func (s *scope) descriptor() map[string]any {
 }
 
 func (s *scope) tools() []object {
-	tools := make([]object, 0, 3)
-	add := func(name, description, key string, property object) {
-		tools = append(tools, object{
-			"name": name, "description": description,
-			"inputSchema": object{"type": "object", "properties": object{key: property}, "required": []string{key}, "additionalProperties": false},
-			"annotations": object{"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
-		})
-	}
-	if len(s.pages) > 0 {
-		add("ragflow_memory_read", "Read a Memory page explicitly selected for this session.", "id", object{"type": "string", "enum": s.pages})
-		add("ragflow_memory_search", "Find cited lines within Memory pages explicitly selected for this session.", "query", object{"type": "string", "minLength": 1, "maxLength": 512})
+	tools := make([]object, 0, 8)
+	policy := s.memoryToolPolicy()
+	for _, tool := range memoryToolDefinitions() {
+		if s.memoryToolAllowed(tool["name"].(string), policy) {
+			tools = append(tools, tool)
+		}
 	}
 	if len(s.datasets) > 0 {
-		add("ragflow_knowledge_search", "Search Knowledge datasets explicitly selected for this session.", "query", object{"type": "string", "minLength": 1, "maxLength": 2000})
+		tools = append(tools, object{
+			"name": "ragflow_knowledge_search", "description": "Search Knowledge datasets explicitly selected for this session.",
+			"inputSchema": object{"type": "object", "properties": object{"query": object{"type": "string", "minLength": 1, "maxLength": 2000}}, "required": []string{"query"}, "additionalProperties": false},
+			"annotations": object{"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
+		})
 	}
 	return tools
 }
@@ -128,7 +129,7 @@ func mcpText(value any) (object, error) {
 	if err != nil {
 		return nil, err
 	}
-	result := object{"content": []object{{"type": "text", "text": string(text)}}}
+	result := object{"content": []object{{"type": "text", "text": string(text)}}, "structuredContent": value}
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		return nil, err
@@ -176,7 +177,12 @@ func (s *scope) dispatch(ctx context.Context, message json.RawMessage) any {
 	case "tools/call":
 		result, err := s.call(ctx, request["params"])
 		if err != nil {
-			result, _ = mcpText(object{"error": "Context unavailable, invalid arguments, or resource outside the approved session scope."})
+			code, message := "CONTEXT_UNAVAILABLE", "Context unavailable or resource outside the approved session scope."
+			var failure *memoryToolError
+			if errors.As(err, &failure) {
+				code, message = failure.code, failure.message
+			}
+			result, _ = mcpText(object{"error": object{"code": code, "message": message, "retryable": false}})
 			result["isError"] = true
 		}
 		response["result"] = result
@@ -191,38 +197,30 @@ func (s *scope) call(ctx context.Context, raw json.RawMessage) (object, error) {
 		Name      string                     `json:"name"`
 		Arguments map[string]json.RawMessage `json:"arguments"`
 	}
-	if json.Unmarshal(raw, &params) != nil || len(params.Arguments) != 1 {
-		return nil, errors.New("invalid MCP arguments")
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&params) != nil {
+		return nil, invalidMemoryArguments()
 	}
-	key, limit := "query", 2000
-	if params.Name == "ragflow_memory_read" {
-		key = "id"
-	} else if params.Name == "ragflow_memory_search" {
-		limit = 512
+	if strings.HasPrefix(params.Name, "memory_") {
+		return s.callMemoryTool(ctx, params.Name, params.Arguments)
 	}
 	var value string
-	if json.Unmarshal(params.Arguments[key], &value) != nil || strings.TrimSpace(value) == "" || utf8.RuneCountInString(value) > limit {
-		return nil, errors.New("invalid MCP arguments")
+	if params.Name != "ragflow_knowledge_search" || len(params.Arguments) != 1 ||
+		json.Unmarshal(params.Arguments["query"], &value) != nil || strings.TrimSpace(value) == "" || utf8.RuneCountInString(value) > 2000 {
+		return nil, invalidMemoryArguments()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var result any
-	var err error
-	switch {
-	case params.Name == "ragflow_memory_read" && slices.Contains(s.pages, value):
-		result, err = s.memory.Get(value)
-	case params.Name == "ragflow_memory_search" && len(s.pages) > 0:
-		result, err = s.memory.Search(value, s.pages)
-	case params.Name == "ragflow_knowledge_search" && len(s.datasets) > 0:
-		result, err = s.searchKnowledge(ctx, value)
-	default:
+	if len(s.datasets) == 0 {
 		return nil, errors.New("invalid MCP tool call")
 	}
+	result, err := s.searchKnowledge(ctx, value)
 	if err != nil {
 		return nil, err
 	}
-	return mcpText(result)
+	return mcpText(object{"results": result})
 }
 
 func (s *scope) searchKnowledge(ctx context.Context, question string) (any, error) {
