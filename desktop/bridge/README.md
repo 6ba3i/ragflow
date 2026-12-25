@@ -4,7 +4,7 @@ The Linux app and browser preview each use a local Node bridge. Each chat starts
 
 ## Linux desktop app
 
-Open **RAGFlow Harness** from Applications. The Tauri window starts the embedded Go engine and the local bridge. Closing the window stops both. The app uses the system WebKitGTK 4.1 runtime, Node.js 20 or later and `flock`. Make the installed `codex`, `codebuddy`, `dsh` and `claude` executables available on the desktop session's PATH or set the absolute paths described below.
+Open **RAGFlow Harness** from Applications. The Tauri window starts the embedded Go engine and the local bridge. Closing the window stops both. The bridge uses the system WebKitGTK 4.1 runtime, Node.js 20 or later and `flock`. Providers can require a newer Node version. In particular, `@deepseek-ai/dsh` 0.3.0-rc.5 declares `^24.22.3 || >=26.13.1`. Node 24.13.0 is outside that range. Make the installed `codex`, `codebuddy`, `dsh` and `claude` executables available on the desktop session's PATH or set the absolute paths described below. The desktop session's Node and PATH can differ from an interactive terminal.
 
 The default workspace is `~/.local/share/ai.infini.ragflow.harness/data`, with chat history and Memory under `bridge/`. The preview keeps its own history. Startup diagnostics are in `~/.local/share/ai.infini.ragflow.harness/logs/engine.log`. The app uses loopback ports 19391, 19393, 19394 and 43190, plus a temporary UI port.
 
@@ -15,7 +15,21 @@ To build the Debian package, prepare the Go desktop native libraries, model asse
 bash desktop/build.sh --release-size --bundles deb
 ```
 
-The package lands in `desktop/src-tauri/target/release/bundle/deb/`. The build compiles a separate frontend in `.cache/ragflow-harness-web`. Use `--no-engine` only with a previously built native engine that embeds the same bridge port.
+The Linux harness package is version 0.2.0 and lands in `desktop/src-tauri/target/release/bundle/deb/`. The build compiles a separate frontend in `.cache/ragflow-harness-web` and stages the bridge version and source revision in `bridge/build.json`. Use `--no-engine` only with a previously built native engine that embeds the intended UI revision and bridge port. Source edits do not update an installed package. On the local Harnesses screen, compare the UI build, bridge build and workspace ID before diagnosing missing chats. The ID identifies a data directory without printing its full path. Check its version and checksum before replacing an existing installation.
+
+Native Linux builds open the integrated harness. Other native platforms keep the ordinary Knowledge home because their shell does not yet start the harness bridge. Browser previews retain the harness home.
+
+## Paired development
+
+From the checkout root, use the tracked Linux launcher with the existing web dependencies and Node version supported by Vite.
+
+```sh
+RAGFLOW_DEV_POLL=1 bash desktop/dev.sh
+```
+
+This starts both processes in the foreground at `http://127.0.0.1:15176/harness-demo` and bridge port 43176. Ctrl-C stops the pair. It does not manage systemd services. An occupied port fails before starting either process. Use `RAGFLOW_DEV_UI_PORT` and `RAGFLOW_DEV_BRIDGE_PORT` to choose a different pair. The bridge data defaults to `~/.local/share/ragflow-harness-dev-15176`, honoring `XDG_DATA_HOME` or an explicit `RAGFLOW_BRIDGE_HOME`. Each UI port gets its own Vite cache under `.cache/`.
+
+`RAGFLOW_DEV_POLL=1` enables one-second polling for hosts that exhaust inotify watchers. Omit it to use native watching with lower idle CPU use. The launcher pairs the browser origin, bridge URL, data directory and cache, and passes a shared source revision to the UI and bridge. Executables are discovered on the launcher's PATH, with explicit `_BIN` variables taking precedence. It does not sign in, install providers or send prompts. Models and Knowledge still require the desktop API at loopback port 19380, configurable through `RAGFLOW_DESKTOP_API_PORT`.
 
 ## Local preview
 
@@ -46,8 +60,8 @@ Run the existing Go desktop API separately for Knowledge and Models. Use `node d
 - The browser retries interrupted streams using an event cursor. The bridge keeps up to 10,000 events or 8 MiB per chat and stops disconnected processes after 60 seconds. Reloading discards the browser's in-memory connection. The bridge allows 32 sessions including recently finished sessions retained for replay.
 - Native requests expire after ten minutes. Only supported one-time actions, turn-scoped permissions and non-secret questions are available. Review what the harness asks to do before accepting. Claude Code uses its default permission mode. When it requests a decision, the app offers one-time approval or rejection and supports single or multiple answers to Claude questions. Tool arguments can appear in the session event stream. Keep secrets out of commands and answers.
 - The data directory defaults to `$XDG_DATA_HOME/ragflow-desktop-harness`, falling back to `~/.local/share/ragflow-desktop-harness`. Set `RAGFLOW_BRIDGE_HOME` to override it. The previous temporary directory is left untouched. To reuse it explicitly, select the former `$TMPDIR/ragflow-desktop-harness` directory as the bridge home after checking ownership and permissions. Use one bridge per data directory.
-- The desktop UI enables local chat saving by default. Clear **Save new chats on this desktop** in **+ New** before choosing an agent to keep new chats out of history for this page visit. Saved chats contain user and assistant text, provenance and a native session ID when available. The limit is 512 messages or 1 MiB of text. Text may contain private data. The bridge writes snapshots after turns and at orderly end of chat. Chats created without saving cannot be recovered from the bridge. The harness may maintain its own history.
-- **Copy transcript to Memory** writes the saved conversation as Markdown with source references. Manual edits protect the page from automatic replacement. Memory uses Markdown files, revision checks and snapshot history. Search returns matching lines with citations. External editors do not share the bridge write lock. Reload to reconcile changes before saving.
+- The desktop UI enables local chat saving by default. Clear **Save new chats on this desktop** in **+ New** before choosing an agent to keep new chats out of history for this page visit. Saved chats contain user and assistant text, provenance and a native session ID when available. The limit is 512 messages or 1 MiB of text. Text may contain private data. The bridge writes snapshots after turns and retries an uncommitted save at orderly end of chat. On a final save error, copy unsaved text before leaving. If a send is unconfirmed, check the conversation before restoring and sending the draft again. Chats created without saving cannot be recovered from the bridge. The harness may maintain its own history.
+- **Copy transcript to Memory** copies completed messages from the committed snapshot into Markdown with source references. Failed, cancelled and interrupted turns remain marked in history and are excluded from text fallback and copies. Memory accepts up to 512 pages and 1 MiB per page including provenance. Existing pages remain readable and editable at capacity. Manual edits protect the page from automatic replacement. Memory uses Markdown files, revision checks and snapshot history. Search returns matching lines with citations. External editors do not share the bridge write lock. Reload to reconcile changes before saving.
 - The bridge keeps saved chats, revisions and nonempty run directories until the owner removes them. Keep this directory private. The bridge removes each process’s separate temporary directory on exit.
 
 ## Continuing a saved chat
@@ -55,15 +69,15 @@ Run the existing Go desktop API separately for Knowledge and Models. Use `node d
 Select a saved conversation in **Chats** to open it directly in the composer with its original agent. This ends the current idle session and starts the selected harness without sending a message. If the agent is unavailable or the chat is already open elsewhere, you can still read the transcript and copy it to Memory. Finish or cancel a running turn first. Follow-ups append to the same saved conversation. Only one window can write to a chat at a time.
 
 - **Resumed** means the harness reopened its native session. Codex uses persistent threads for saved chats and calls `thread/resume`. Claude Code assigns each saved chat a separate UUID and reopens it with `--resume`. A missing Claude transcript offers text continuation. Other startup errors stop the session. ACP uses `session/resume` or `session/load` when advertised. The bridge displays the saved messages once and sends no transcript on native resume.
-- Older chats, chats with scoped MCP access and chats whose native session cannot be reopened use a fresh session. The composer explains what **Send with history** or Enter will include with the first follow-up. Long conversations include only recent text, as indicated in the composer. The agent receives that text when you send. Files, prior tool state and permissions cannot be reconstructed from text.
-- If native resume fails, use **End chat** and reopen the saved conversation to retry. Opening or closing a chat alone leaves the saved transcript unchanged. A failed first turn using saved text leaves the prior snapshot intact.
+- Chats without a native ID, including scoped chats, can continue in a fresh session. Automatic fallback also applies to known missing history and unsupported resume methods. Other resume errors preserve the original session ID and stop startup. The composer explains what **Send with history** or Enter will include with the first follow-up. Long conversations include only recent text, as indicated in the composer. The agent receives that text when you send. Files, prior tool state and permissions cannot be reconstructed from text.
+- If native resume fails, reopen the saved conversation to retry. Opening or closing a chat alone leaves the saved transcript unchanged. A failed first turn using saved text leaves the prior snapshot intact.
 - Memory and Knowledge access from a previous chat expires when that session ends. Selections for a new chat remain pending when continuing a saved chat.
 
 ## Agent and model selection
 
 Choose **+ New** to pick Codex, CodeBuddy, DeepSeek Harness or Claude Code. Selecting an agent ends the current session. Opening the picker alone keeps the current chat running.
 
-The model control below the message box lists models reported by the active harness. Codex uses `model/list` and passes a selection on the next `turn/start`. Claude Code reports models at initialization. The bridge confirms changes with `set_model` and restores the selected model when you reopen a saved chat. If the model disappears from the list, the app warns you and uses the provider default. ACP uses the model configuration option or the session model list when provided. A harness that supplies no choices keeps its default. The bridge does not edit provider configuration files.
+The model control below the message box lists models reported by the active harness. Codex uses `model/list` and passes a selection on the next `turn/start`. The choice stays pending until that request succeeds. Retry discovery if the model list fails to load. Claude Code reports models at initialization. The bridge confirms changes with `set_model` and restores the selected model when you reopen a saved chat. If the model disappears from the list, the app warns you and uses the provider default. ACP uses the model configuration option or the session model list when provided. A harness that supplies no choices keeps its default. The bridge does not edit provider configuration files.
 
 ## Session context
 

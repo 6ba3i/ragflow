@@ -152,12 +152,15 @@ if [ "$mode" = icons ]; then
 fi
 
 if [ "$engine" = on ]; then
+  export RAGFLOW_DESKTOP_WEB_DIST="$repo_root/.cache/ragflow-desktop-web"
+  export VITE_HARNESS_HOME=false
   if [ "$(uname -s)" = Linux ]; then
-    # Keep the native bridge address out of the running browser preview.
     export RAGFLOW_DESKTOP_WEB_DIST="$repo_root/.cache/ragflow-harness-web"
-    (cd "$repo_root/web" && VITE_BRIDGE_URL='' VITE_BRIDGE_PORT=43190 \
-      ./node_modules/.bin/vite build --mode desktop --outDir "$RAGFLOW_DESKTOP_WEB_DIST" --emptyOutDir)
+    export VITE_HARNESS_HOME=true
   fi
+  # Native builds never reuse the independent browser preview's assets.
+  (cd "$repo_root/web" && VITE_BRIDGE_URL='' VITE_BRIDGE_PORT=43190 \
+    ./node_modules/.bin/vite build --mode desktop --outDir "$RAGFLOW_DESKTOP_WEB_DIST" --emptyOutDir)
   echo "=== engine ==="
   bash "$repo_root/build.sh" --desktop ${release_size:+"$release_size"}
 fi
@@ -166,6 +169,20 @@ echo "=== staging bundle inputs ==="
 regen_icons
 bash "$here/stage-sidecar.sh"
 bash "$here/stage-resources.sh"
+if [ "$(uname -s)" = Linux ]; then
+  node --input-type=module - "$here/src-tauri/binaries/bridge/build.json" "$here/src-tauri/tauri.linux.conf.json" <<'NODE'
+import { execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+let revision = 'unknown';
+try {
+  revision = execFileSync('git', ['describe', '--always', '--dirty', '--abbrev=12'], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+} catch {}
+const { version } = JSON.parse(readFileSync(process.argv[3], 'utf8'));
+writeFileSync(process.argv[2], JSON.stringify({ version, revision }) + '\n');
+NODE
+fi
 
 if [ "$mode" = dev ]; then
   # dev's resource_dir() is target/debug, which holds no bundle: point the engine

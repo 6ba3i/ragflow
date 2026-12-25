@@ -40,6 +40,13 @@ type Provider = {
   provider: ProviderName;
   configured: boolean;
   available: boolean;
+  warning?: string;
+};
+
+type Discovery = {
+  providers: Provider[];
+  build?: { version?: string; revision: string };
+  workspace?: string;
 };
 
 type Models = {
@@ -301,12 +308,13 @@ const MemoMemory = memo(MemoryWorkspace);
 export default function HarnessDemo() {
   const [view, setView] = useState<View>('home');
   const [attempt, setAttempt] = useState(0);
-  const [bridge, setBridge] = useState<{
-    capability: string;
-    providers: Provider[];
-    local: boolean;
-    checkedAt: string;
-  }>();
+  const [bridge, setBridge] = useState<
+    Discovery & {
+      capability: string;
+      local: boolean;
+      checkedAt: string;
+    }
+  >();
   const [connectionError, setConnectionError] = useState('');
   const [connecting, setConnecting] = useState(true);
   const { capability = '', providers = [] } = bridge ?? {};
@@ -466,13 +474,10 @@ export default function HarnessDemo() {
             : {},
           signal,
         });
-        const { providers } = await request<{ providers: Provider[] }>(
-          '/v1/providers',
-          {
-            headers: { Authorization: `Bearer ${capability}` },
-            signal,
-          },
-        );
+        const discovery = await request<Discovery>('/v1/providers', {
+          headers: { Authorization: `Bearer ${capability}` },
+          signal,
+        });
         if (controller.signal.aborted) return;
         if (lastCapability.current && lastCapability.current !== capability) {
           setSession(undefined);
@@ -484,9 +489,9 @@ export default function HarnessDemo() {
         }
         lastCapability.current = capability;
         setBridge({
+          ...discovery,
           capability,
           local,
-          providers,
           checkedAt: dayjs().format('HH:mm:ss'),
         });
       } catch (cause) {
@@ -1480,6 +1485,11 @@ export default function HarnessDemo() {
                                 </div>
                               </div>
                             </div>
+                            {provider.warning && (
+                              <p role="status" className="view-sub">
+                                {provider.warning}
+                              </p>
+                            )}
                             <div className="harness-foot">
                               <span className="harness-off-note">
                                 {!capability
@@ -1598,6 +1608,28 @@ export default function HarnessDemo() {
                     </div>
                     <div className="card">
                       <div className="card-kicker">Current status</div>
+                      {bridge?.local && (
+                        <>
+                          <div className="server-row">
+                            <span>UI build</span>
+                            <b className="break-all">
+                              {import.meta.env.VITE_HARNESS_REVISION ||
+                                'unknown'}
+                            </b>
+                          </div>
+                          <div className="server-row">
+                            <span>Bridge build</span>
+                            <b className="break-all">
+                              {bridge.build?.version}{' '}
+                              {bridge.build?.revision ?? 'unknown'}
+                            </b>
+                          </div>
+                          <div className="server-row">
+                            <span>Workspace ID</span>
+                            <b>{bridge.workspace ?? 'unknown'}</b>
+                          </div>
+                        </>
+                      )}
                       <div className="server-row">
                         <span>Bridge</span>
                         <b>{bridgeStatus}</b>
@@ -1629,19 +1661,25 @@ export default function HarnessDemo() {
                   ? 'Choosing an agent ends the current session.'
                   : 'Choose an agent to start a chat.'}
               </DialogDescription>
-              {displayedProviders.map(({ provider, available }) => (
-                <Button
-                  variant="outline"
-                  className="justify-between"
-                  key={provider}
-                  disabled={!available || !bridge || !canSwitch}
-                  onClick={() => void startSession(provider)}
-                >
-                  {providerLabels[provider]}
-                  <span className="text-xs">
-                    {available ? 'Start chat' : 'Unavailable'}
-                  </span>
-                </Button>
+              {displayedProviders.map(({ provider, available, warning }) => (
+                <div key={provider} className="grid gap-1">
+                  <Button
+                    variant="outline"
+                    className="justify-between"
+                    disabled={!available || !bridge || !canSwitch}
+                    onClick={() => void startSession(provider)}
+                  >
+                    {providerLabels[provider]}
+                    <span className="text-xs">
+                      {available ? 'Start chat' : 'Unavailable'}
+                    </span>
+                  </Button>
+                  {warning && (
+                    <p role="status" className="text-xs">
+                      {warning}
+                    </p>
+                  )}
+                </div>
               ))}
               {savingOption}
               {bridge?.local &&

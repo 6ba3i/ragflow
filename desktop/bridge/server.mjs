@@ -1,8 +1,8 @@
 import http from 'node:http';
 import { once } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { access, lstat, mkdir, rm, stat, rmdir } from 'node:fs/promises';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { access, lstat, mkdir, readFile, realpath, rm, stat, rmdir } from 'node:fs/promises';
 import { createScopedMcp, sessionMcpDescriptor, searchKnowledge } from './mcp.mjs';
 import { createChatStore, createMemoryStore } from './memory.mjs';
 import os from 'node:os';
@@ -21,6 +21,19 @@ const BRIDGE_HOME = path.resolve(
 );
 const memory = createMemoryStore(BRIDGE_HOME);
 const chats = createChatStore(BRIDGE_HOME);
+const build = await readFile(new URL('./build.json', import.meta.url), 'utf8')
+  .then(JSON.parse)
+  .catch(async error => {
+    if (error.code !== 'ENOENT') throw error;
+    let revision = process.env.RAGFLOW_HARNESS_REVISION;
+    if (!revision) {
+      const result = await promisify(execFile)('git', ['describe', '--always', '--dirty', '--abbrev=12'],
+        { cwd: new URL('./', import.meta.url), timeout: 2000 }).catch(() => null);
+      revision = result?.stdout.trim() || 'unknown';
+    }
+    return { revision };
+  });
+const workspace = createHash('sha256').update(BRIDGE_HOME).digest('hex').slice(0, 10);
 const listenAll = BRIDGE_HOST === '0.0.0.0';
 const ALLOWED_HOSTS = new Set(
   (process.env.RAGFLOW_BRIDGE_ALLOWED_HOSTS || (BRIDGE_HOST === '127.0.0.1' ? `localhost:${BRIDGE_PORT},127.0.0.1:${BRIDGE_PORT}` : `${BRIDGE_HOST}:${BRIDGE_PORT}`))
@@ -456,6 +469,22 @@ async function available(command) {
   }
 }
 
+async function dshWarning(executable) {
+  // The npm CLI uses the Node runtime on PATH. Other distributions have their own requirements.
+  try {
+    const entry = await realpath(executable);
+    const file = path.resolve(path.dirname(entry), '..', 'package.json');
+    const { name, engines } = JSON.parse(await readFile(file, 'utf8'));
+    if (name !== '@deepseek-ai/dsh' || engines?.node !== '^24.22.3 || >=26.13.1') return;
+    const [major, minor, patch] = process.versions.node.split('.').map(Number);
+    if (major > 26 || (major === 26 && (minor > 13 || (minor === 13 && patch >= 1))) ||
+        (major === 24 && (minor > 22 || (minor === 22 && patch >= 3)))) return;
+    return `Node ${process.versions.node} is outside the DSH requirement ${engines.node}. Startup or tools may fail.`;
+  } catch {
+    // Standalone executables need not have an npm manifest.
+  }
+}
+
 function expireDetached(session) {
   clearTimeout(session.orphanTimer);
   if (!session.finished && !session.streams.size) {
@@ -761,10 +790,13 @@ async function handle(req, res) {
   }
   if (req.method === 'GET' && url.pathname === '/v1/providers') {
     return json(res, 200, {
+      ...(device.local && { build, workspace }),
       providers: await Promise.all(PROVIDERS.map(async (provider) => ({
         provider,
         configured: Boolean(commands[provider].executable),
         available: await available(commands[provider]),
+        warning: device.local && provider === 'dsh' && commands.dsh.executable
+          ? await dshWarning(commands.dsh.executable) : undefined,
       }))),
     });
   }

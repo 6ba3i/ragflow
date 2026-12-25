@@ -43,7 +43,16 @@ const routeConfigOptions = [
     children: [
       {
         path: Routes.Root,
-        element: <Navigate to={Routes.HarnessDemo} replace />,
+        element: (
+          <Navigate
+            to={
+              import.meta.env.VITE_HARNESS_HOME === 'false'
+                ? Routes.Datasets
+                : Routes.HarnessDemo
+            }
+            replace
+          />
+        ),
       },
     ],
   },

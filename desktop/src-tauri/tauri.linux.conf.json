@@ -1,5 +1,6 @@
 {
   "productName": "RAGFlow Harness",
+  "version": "0.2.0",
   "mainBinaryName": "ragflow-harness",
   "identifier": "ai.infini.ragflow.harness",
   "bundle": {

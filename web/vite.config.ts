@@ -1,5 +1,6 @@
 import { inspectorServer } from '@react-dev-inspector/vite-plugin';
 import react from '@vitejs/plugin-react';
+import { execFileSync } from 'node:child_process';
 import path from 'path';
 import { defineConfig, loadEnv } from 'vite';
 import { createHtmlPlugin } from 'vite-plugin-html';
@@ -78,6 +79,23 @@ export default defineConfig(async ({ mode, command }) => {
   // Load env from .env file (also loads .env.local, .env.[mode], .env.[mode].local)
   const env = loadEnv(mode, process.cwd(), '');
   const desktopTarget = await resolveDesktopTarget(mode, command, env);
+  let harnessRevision =
+    process.env.VITE_HARNESS_REVISION || env.VITE_HARNESS_REVISION;
+  if (mode === 'desktop' && !harnessRevision) {
+    try {
+      harnessRevision = execFileSync(
+        'git',
+        ['describe', '--always', '--dirty', '--abbrev=12'],
+        {
+          cwd: __dirname,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        },
+      ).trim();
+    } catch {
+      harnessRevision = 'unknown';
+    }
+  }
 
   // The frontend serves only the Go backend.
   const apiProxyTarget =
@@ -141,6 +159,7 @@ export default defineConfig(async ({ mode, command }) => {
     ],
     define: {
       __DESKTOP_TARGET__: JSON.stringify(desktopTarget),
+      'import.meta.env.VITE_HARNESS_REVISION': JSON.stringify(harnessRevision),
     },
     resolve: {
       alias: {
@@ -196,7 +215,10 @@ export default defineConfig(async ({ mode, command }) => {
     assetsInclude: ['**/*.md'],
     base: env.VITE_BASE_URL,
     publicDir: 'public',
-    cacheDir: './node_modules/.vite-cache',
+    cacheDir:
+      process.env.VITE_CACHE_DIR ||
+      env.VITE_CACHE_DIR ||
+      './node_modules/.vite-cache',
     optimizeDeps: {
       include: [
         'react',
