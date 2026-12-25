@@ -229,10 +229,15 @@ function appendEvent(events: BridgeEvent[], event: BridgeEvent) {
         ? 'cancelled'
         : event.type === 'terminal'
           ? 'stopped'
-          : undefined,
+          : event.type === 'turn_completed'
+            ? 'unconfirmed'
+            : undefined,
     );
   }
-  if (event.type === 'tool_update' && event.itemId) {
+  if (
+    (event.type === 'tool_started' || event.type === 'tool_update') &&
+    event.itemId
+  ) {
     const index = events.findIndex(
       (row) =>
         row.type === 'tool_started' &&
@@ -241,7 +246,12 @@ function appendEvent(events: BridgeEvent[], event: BridgeEvent) {
     );
     if (index >= 0) {
       const updated = events.slice();
-      updated[index] = { ...events[index], status: event.status };
+      const previous = events[index];
+      updated[index] = {
+        ...previous,
+        tool: event.tool || previous.tool,
+        status: event.status ?? previous.status,
+      };
       return updated;
     }
   }

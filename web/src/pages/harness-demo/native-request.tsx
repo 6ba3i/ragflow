@@ -202,12 +202,14 @@ export function NativeRequest({
               ? 'Grant permissions for this turn?'
               : event.nativeMethod === 'item/fileChange/requestApproval'
                 ? 'Allow file changes?'
-                : 'Review requested action'}
+                : params?.kind === 'read'
+                  ? 'Allow this file read?'
+                  : 'Review requested action'}
           </strong>
           {reviewIncomplete && (
             <p role="alert">
-              Complete proposed changes are unavailable. Decline and review this
-              action in the native harness.
+              The harness provided too little information to approve this
+              action. Decline it and review the request in the native harness.
             </p>
           )}
           {event.nativeMethod === 'item/permissions/requestApproval' && (
