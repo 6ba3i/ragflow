@@ -17,9 +17,9 @@ import (
 
 type device struct {
 	id, address, origin, capability string
-	local, approvalOnly            bool
-	expires                        time.Time
-	timer                          *time.Timer
+	local, approvalOnly             bool
+	expires                         time.Time
+	timer                           *time.Timer
 }
 
 type deviceRegistry struct {

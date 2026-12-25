@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RAGFlow Approvals</title>
+<style nonce="{{NONCE}}">
+:root{color-scheme:light dark;font:16px system-ui,sans-serif}
+body{margin:0 auto;padding:24px 16px;max-width:720px}
+h1{font-size:24px}h2{font-size:18px;overflow-wrap:anywhere}
+button{font:inherit;padding:12px 16px;min-height:44px;border:1px solid GrayText;border-radius:6px;cursor:pointer}
+button:disabled{cursor:wait;opacity:.6}
+article{border-top:1px solid GrayText;padding:16px 0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:14px ui-monospace,monospace}
+.actions{display:flex;gap:12px;flex-wrap:wrap}
+#status{min-height:24px;overflow-wrap:anywhere}
+</style></head><body>
+<h1>RAGFlow Approvals</h1>
+<p id="device"></p>
+<p id="status" role="status" aria-live="polite">Connect to request access.</p>
+<button id="connect" type="button">Connect</button>
+<button id="disconnect" type="button" hidden>Disconnect</button>
+<main id="requests" aria-label="Pending approvals"></main>
+<script nonce="{{NONCE}}">
+const status = document.getElementById('status');
+const requests = document.getElementById('requests');
+const connect = document.getElementById('connect');
+const disconnect = document.getElementById('disconnect');
+let capability = '';
+let timer;
+let generation = 0;
+let busy = false;
+async function api(path, body = {}, method = 'POST') {
+  const response = await fetch(path, {
+    method, cache: 'no-store', credentials: 'omit',
+    headers: { 'content-type': 'application/json',
+      ...(capability ? { authorization: 'Bearer ' + capability } : {}) },
+    ...(method === 'POST' ? { body: JSON.stringify(body) } : {}),
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) forget();
+    throw new Error(result.error || 'Request failed');
+  }
+  return result;
+}
+function forget() {
+  generation++;
+  capability = '';
+  document.getElementById('device').textContent = '';
+  clearTimeout(timer);
+  requests.replaceChildren();
+  connect.hidden = false;
+  disconnect.hidden = true;
+}
+function text(tag, value) {
+  const element = document.createElement(tag);
+  element.textContent = value;
+  return element;
+}
+function render(items) {
+  requests.replaceChildren();
+  for (const item of items) {
+    const article = document.createElement('article');
+    article.append(text('h2', item.event.nativeMethod || 'Permission request'));
+    if (item.provider) article.append(text('p', item.provider));
+    article.append(text('p', 'Expires at ' + new Date(item.event.expiresAt).toLocaleTimeString()));
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const params = item.event.params || {};
+    for (const [name, value] of Object.entries(params)) {
+      if (['options','availableDecisions','reviewIncomplete'].includes(name)) continue;
+      article.append(text('strong', name), text('pre', typeof value === 'string' ? value : JSON.stringify(value, null, 2)));
+    }
+    if (params.reviewIncomplete) article.append(text('p', 'Incomplete information. Review this action on the desktop.'));
+    const accept = item.event.nativeMethod === 'item/permissions/requestApproval' ? 'Allow for this turn' : 'Approve once';
+    const choices = Array.isArray(params.options)
+      ? params.options.filter(option => ['allow_once', 'reject_once'].includes(option.kind))
+        .map(option => [option.kind === 'allow_once' ? 'Approve once' : 'Reject',
+          { optionId: option.optionId }, option.kind === 'allow_once'])
+      : (params.availableDecisions || []).filter(decision => ['accept', 'decline', 'cancel'].includes(decision))
+        .map(decision => [decision === 'accept' ? accept : decision === 'cancel' ? 'Cancel' : 'Reject',
+          decision, decision === 'accept']);
+    if (!choices.length) choices.push(['Cancel', 'cancel', false]);
+    for (const [label, decision, approves] of choices) {
+      const button = text('button', label);
+      button.type = 'button';
+      button.disabled = approves && params.reviewIncomplete;
+      button.onclick = async () => {
+        if (busy || Date.now() >= item.event.expiresAt) return;
+        busy = true;
+        clearTimeout(timer);
+        for (const control of requests.querySelectorAll('button')) control.disabled = true;
+        try {
+          await api('/v1/approval-inbox/' + encodeURIComponent(item.requestId), { decision });
+          status.textContent = 'Response sent.';
+        } catch (error) {
+          status.textContent = error.message;
+        } finally {
+          busy = false;
+          if (capability) void poll();
+        }
+      };
+      actions.append(button);
+    }
+    article.append(actions);
+    requests.append(article);
+  }
+}
+async function poll() {
+  clearTimeout(timer);
+  if (!capability || busy) return;
+  const started = generation;
+  try {
+    const result = await api('/v1/approval-inbox', {}, 'GET');
+    if (started !== generation || busy) return;
+    render(result.approvals);
+    status.textContent = result.approvals.length
+      ? result.approvals.length + ' pending approvals' : 'No pending approvals.';
+  } catch (error) {
+    if (started === generation || !capability) {
+      requests.replaceChildren();
+      status.textContent = error.message;
+    }
+  } finally {
+    if (capability && !document.hidden && started === generation) timer = setTimeout(poll, 2500);
+  }
+}
+connect.onclick = async () => {
+  connect.disabled = true;
+  status.textContent = 'Waiting for desktop approval...';
+  try {
+    const result = await api('/pair');
+    capability = result.capability;
+    document.getElementById('device').textContent = 'Pairing ID: ' + result.label;
+    generation++;
+    connect.hidden = true;
+    disconnect.hidden = false;
+    await poll();
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    connect.disabled = false;
+  }
+};
+disconnect.onclick = async () => {
+  disconnect.disabled = true;
+  try {
+    await api('/disconnect');
+    forget();
+    status.textContent = 'Disconnected.';
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    disconnect.disabled = false;
+  }
+};
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(timer);
+  if (!document.hidden && capability && !busy) void poll();
+});
+</script></body></html>
