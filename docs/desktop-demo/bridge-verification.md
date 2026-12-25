@@ -1,5 +1,7 @@
 # Local bridge verification
 
+> Historical verification of the JavaScript demo. For the current Go bridge, see the [desktop guide](../../desktop/bridge/README.md).
+
 The bridge is implemented in `desktop/bridge/server.mjs` using only Node standard-library modules. It does not package or execute a vendor harness by default.
 
 ## Synthetic boundary evidence

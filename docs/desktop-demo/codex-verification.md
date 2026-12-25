@@ -1,5 +1,7 @@
 # Codex app-server verification
 
+> Historical verification of the JavaScript demo. For the current Go bridge, see the [desktop guide](../../desktop/bridge/README.md).
+
 ## Adapter
 
 The first provider adapter is `desktop/bridge/codex.mjs`. It starts Codex with `codex app-server`, negotiates `initialize` and `initialized`, creates an ephemeral workspace-write thread under the bridge-owned session directory, forwards text turns, renders streamed assistant deltas, forwards native approval and user-input requests, and sends `turn/interrupt` for cancellation.

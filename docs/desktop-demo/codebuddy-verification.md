@@ -1,5 +1,7 @@
 # CodeBuddy ACP verification
 
+> Historical verification of the JavaScript demo. For the current Go bridge, see the [desktop guide](../../desktop/bridge/README.md).
+
 ## Adapter
 
 `desktop/bridge/acp.mjs` launches the user-installed CodeBuddy executable with `--acp`, negotiates ACP v1, creates a session in the bridge-owned working directory, forwards text prompts, maps streamed ACP session updates to bridge events, maps native permission requests to the bridge approval endpoint, and sends ACP cancellation requests. Provider errors are reduced to a bounded message before they reach the UI.
