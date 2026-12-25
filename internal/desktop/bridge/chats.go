@@ -39,7 +39,7 @@ func (b *Bridge) handleChats(w http.ResponseWriter, r *http.Request, d *device, 
 			return
 		}
 		if len(parts) == 3 {
-			writeJSON(w, http.StatusOK, object{"id": chat.ID, "provider": chat.Provider, "createdAt": chat.CreatedAt, "messages": chat.Messages})
+			writeJSON(w, http.StatusOK, object{"id": chat.ID, "provider": chat.Provider, "createdAt": chat.CreatedAt, "messages": chat.Messages, "agents": chat.Agents})
 			return
 		}
 		report := object{"changes": []any{}, "snapshotUnavailable": true}

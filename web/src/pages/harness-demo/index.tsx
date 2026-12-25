@@ -121,13 +121,27 @@ async function reattach(
 }
 
 function transcriptRows(chat: Chat): BridgeEvent[] {
-  return chat.messages.map(({ id, role, text, status, decisions }) => ({
-    id,
-    decisions,
-    text,
-    status,
-    type: role === 'user' ? 'user_message' : 'assistant_message',
-  }));
+  return [
+    ...chat.messages.map(({ id, role, text, status, decisions }) => ({
+      id,
+      decisions,
+      text,
+      status,
+      type: role === 'user' ? 'user_message' : 'assistant_message',
+    })),
+    ...(chat.agents ?? []).map((agent) => ({
+      id: `agent:${agent.turnId}:${agent.id}`,
+      type: 'agent_update',
+      agentId: agent.id,
+      parentAgentId: agent.parentId,
+      parentToolId: agent.parentToolId,
+      turnId: agent.turnId,
+      name: agent.name,
+      description: agent.description,
+      status: agent.status,
+      activity: agent.activity,
+    })),
+  ];
 }
 
 const knownProviders: Provider[] = [
@@ -200,6 +214,19 @@ function appendEvent(events: BridgeEvent[], event: BridgeEvent) {
           }
         : row,
     );
+  }
+  if (event.type === 'agent_update') {
+    const index = events.findIndex(
+      (row) =>
+        row.type === 'agent_update' &&
+        row.agentId === event.agentId &&
+        row.turnId === event.turnId,
+    );
+    if (index >= 0) {
+      const updated = events.slice();
+      updated[index] = { ...events[index], ...event };
+      return updated;
+    }
   }
   if (['cancel_requested', 'turn_completed', 'terminal'].includes(event.type)) {
     const cancelled = ['cancelled', 'interrupted'].includes(event.status ?? '');

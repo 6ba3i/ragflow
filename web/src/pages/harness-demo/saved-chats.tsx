@@ -16,6 +16,16 @@ export type Chat = {
   sessionId?: string;
   attachKey?: string;
   chatId?: string;
+  agents?: {
+    id: string;
+    parentId?: string;
+    parentToolId?: string;
+    turnId?: string;
+    name?: string;
+    description?: string;
+    status: string;
+    activity?: string;
+  }[];
   messages: {
     id: string;
     role: string;

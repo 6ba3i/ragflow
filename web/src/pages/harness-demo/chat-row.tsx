@@ -23,6 +23,12 @@ export type ChatRowEvent = NativeRequestEvent & {
   exitCode?: number;
   durationMs?: number;
   decisions?: { status: string; outcome?: string }[];
+  agentId?: string;
+  parentAgentId?: string;
+  parentToolId?: string;
+  name?: string;
+  description?: string;
+  activity?: string;
 };
 
 const ProviderInitials: Record<ProviderName, string> = {
@@ -132,6 +138,37 @@ export default memo(function ChatRow({
               {outcome && ' · Tool ' + (StatusLabels[outcome] ?? outcome)}
             </div>
           ))}
+        </div>
+      </div>
+    );
+  }
+  if (event.type === 'agent_update') {
+    return (
+      <div
+        className={`border-b border-border-default py-2 text-sm${event.parentAgentId ? ' ml-4' : ''}`}
+      >
+        <div className="flex min-w-0 items-start gap-2">
+          <LoaderCircle
+            size={15}
+            className={`mt-0.5 shrink-0 text-text-secondary${['running', 'pending', 'in_progress', 'inProgress'].includes(event.status ?? '') ? ' animate-spin' : ''}`}
+            aria-hidden="true"
+          />
+          <span className="min-w-0 flex-1 break-words text-text-primary">
+            {event.name || 'Subagent'}
+            {event.description && (
+              <span className="block text-xs text-text-secondary">
+                {event.description}
+              </span>
+            )}
+            {event.activity && (
+              <span className="block text-xs text-text-secondary">
+                {event.activity}
+              </span>
+            )}
+          </span>
+          <span className="text-text-secondary">
+            {StatusLabels[event.status ?? ''] ?? event.status}
+          </span>
         </div>
       </div>
     );

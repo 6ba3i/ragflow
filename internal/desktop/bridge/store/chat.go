@@ -26,6 +26,17 @@ type Message struct {
 	Decisions    []Decision `json:"decisions,omitempty"`
 }
 
+type Agent struct {
+	ID          string `json:"id"`
+	ParentID    string `json:"parentId,omitempty"`
+	ParentTool  string `json:"parentToolId,omitempty"`
+	TurnID      string `json:"turnId,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+	Status      string `json:"status"`
+	Activity    string `json:"activity,omitempty"`
+}
+
 type Chat struct {
 	ID        string          `json:"id"`
 	Provider  string          `json:"provider"`
@@ -33,6 +44,7 @@ type Chat struct {
 	NativeID  string          `json:"nativeId,omitempty"`
 	Model     string          `json:"model,omitempty"`
 	Messages  []Message       `json:"messages"`
+	Agents    []Agent         `json:"agents,omitempty"`
 	Changes   json.RawMessage `json:"changes,omitempty"`
 }
 
@@ -50,7 +62,7 @@ func Get(home, id string) (*Chat, error) {
 		return nil, failure(404, "Saved chat unavailable")
 	}
 	var chat Chat
-	if json.Unmarshal(raw, &chat) != nil || chat.ID != id || len(chat.Messages) > 512 {
+	if json.Unmarshal(raw, &chat) != nil || chat.ID != id || len(chat.Messages) > 512 || len(chat.Agents) > 64 {
 		return nil, failure(409, "Invalid saved chat")
 	}
 	var stored struct {
@@ -92,6 +104,12 @@ func Get(home, id string) (*Chat, error) {
 	}
 	for _, message := range chat.Messages {
 		if (message.Role != "user" && message.Role != "assistant") || len(message.Decisions) > 32 {
+			return nil, failure(409, "Invalid saved chat")
+		}
+	}
+	for _, agent := range chat.Agents {
+		if agent.ID == "" || len(agent.ID) > 1024 || len(agent.ParentID) > 1024 || len(agent.ParentTool) > 1024 ||
+			len(agent.TurnID) > 1024 || len(agent.Name) > 200 || len(agent.Description) > 2000 || len(agent.Activity) > 500 {
 			return nil, failure(409, "Invalid saved chat")
 		}
 	}
@@ -170,6 +188,52 @@ func (r *Recorder) Record(event map[string]any, turnID string) bool {
 	kind, _ := event["type"].(string)
 	status, _ := event["status"].(string)
 	itemID, _ := event["itemId"].(string)
+	if kind == "agent_update" {
+		id, _ := event["agentId"].(string)
+		if id == "" || len(id) > 1024 {
+			return false
+		}
+		agent := Agent{ID: id, TurnID: turnID}
+		agent.ParentID, _ = event["parentAgentId"].(string)
+		agent.ParentTool, _ = event["parentToolId"].(string)
+		agent.Name, _ = event["name"].(string)
+		agent.Description, _ = event["description"].(string)
+		agent.Status, _ = event["status"].(string)
+		agent.Activity, _ = event["activity"].(string)
+		if len(agent.ParentID) > 1024 || len(agent.ParentTool) > 1024 || len(agent.Name) > 200 ||
+			len(agent.Description) > 2000 || len(agent.Activity) > 500 {
+			return false
+		}
+		for i := range r.chat.Agents {
+			if r.chat.Agents[i].ID == id && r.chat.Agents[i].TurnID == turnID {
+				if agent.ParentID == "" {
+					agent.ParentID = r.chat.Agents[i].ParentID
+				}
+				if agent.ParentTool == "" {
+					agent.ParentTool = r.chat.Agents[i].ParentTool
+				}
+				if agent.Name == "" {
+					agent.Name = r.chat.Agents[i].Name
+				}
+				if agent.Description == "" {
+					agent.Description = r.chat.Agents[i].Description
+				}
+				if agent.Status == "" {
+					agent.Status = r.chat.Agents[i].Status
+				}
+				r.chat.Agents[i] = agent
+				return true
+			}
+		}
+		if len(r.chat.Agents) >= 64 {
+			return false
+		}
+		if agent.Status == "" {
+			agent.Status = "running"
+		}
+		r.chat.Agents = append(r.chat.Agents, agent)
+		return true
+	}
 	if kind == "request_resolved" && event["kind"] == "approval" && turnID != "" {
 		for i := len(r.chat.Messages) - 1; i >= 0; i-- {
 			message := &r.chat.Messages[i]
@@ -272,6 +336,7 @@ func (r *Recorder) Save(home, checkpointTurn string) error {
 	}
 	snapshot := *r.chat
 	snapshot.Messages = append([]Message{}, r.chat.Messages...)
+	snapshot.Agents = append([]Agent{}, r.chat.Agents...)
 	if checkpointTurn != "" {
 		for i := range snapshot.Messages {
 			if snapshot.Messages[i].TurnID == checkpointTurn {

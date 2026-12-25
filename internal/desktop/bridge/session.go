@@ -98,6 +98,7 @@ func (b *Bridge) open(d *device, opts sessionOptions, chat *store.Chat, fork boo
 			fresh := &store.Chat{ID: s.id, Provider: s.provider, CreatedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000Z")}
 			if fork {
 				fresh.Messages = chat.Messages
+				fresh.Agents = chat.Agents
 			}
 			chat = fresh
 		}
