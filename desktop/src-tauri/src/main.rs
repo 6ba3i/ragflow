@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -71,22 +72,49 @@ fn main() {
             )?)));
             app.manage(Sidecar(child.clone()));
 
+            let product_origin = Arc::new(Mutex::new(None::<tauri::Url>));
+            let window_origin = product_origin.clone();
+            let window_handle = app.handle().clone();
+            let window_number = AtomicU64::new(0);
             // The window exists before the engine is ready, showing the bundled
             // placeholder; it is then redirected to the app's own origin.
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title(&app.package_info().name)
                 .inner_size(1280.0, 840.0)
                 .min_inner_size(960.0, 640.0)
+                .on_new_window(move |url, _| {
+                    let allowed = window_origin.lock().ok().and_then(|origin| origin.clone());
+                    if allowed.is_some_and(|origin| origin.origin() == url.origin()) {
+                        let handle = window_handle.clone();
+                        let label = format!("product-{}", window_number.fetch_add(1, Ordering::Relaxed));
+                        // Creating a WebView in its event callback can block the opener.
+                        std::thread::spawn(move || {
+                            if let Err(error) = WebviewWindowBuilder::new(
+                                &handle, label, WebviewUrl::External(url),
+                            )
+                            .title("RAGFlow")
+                            .inner_size(1280.0, 840.0)
+                            .min_inner_size(960.0, 640.0)
+                            .build() {
+                                eprintln!("ragflow: could not open product window: {error}");
+                            }
+                        });
+                    }
+                    tauri::webview::NewWindowResponse::Deny
+                })
                 .build()?;
 
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 let running = || {
-                    child
-                        .lock()
-                        .ok()
-                        .and_then(|mut guard| guard.as_mut().map(|c| matches!(c.try_wait(), Ok(None))))
-                        .unwrap_or(false)
+                    let Ok(mut guard) = child.lock() else { return false };
+                    if guard.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) {
+                        return true;
+                    }
+                    if let Some(mut child) = guard.take() {
+                        kill_sidecar(&mut child);
+                    }
+                    false
                 };
                 let url = wait_for_url(&ready_file, READY_TIMEOUT, running);
                 let _ = std::fs::remove_file(&ready_file);
@@ -98,6 +126,9 @@ fn main() {
                     );
                     return;
                 };
+                if let Ok(mut origin) = product_origin.lock() {
+                    *origin = url.parse().ok();
+                }
                 if cfg!(target_os = "linux") {
                     url.push_str("harness-demo");
                 }
@@ -122,21 +153,32 @@ fn main() {
                     if let Ok(mut guard) = state.0.lock() {
                         if let Some(mut child) = guard.take() {
                             if child.stdin.take().is_some() {
-                                let deadline = Instant::now() + Duration::from_secs(10);
+                                let deadline = Instant::now() + Duration::from_secs(40);
                                 while Instant::now() < deadline {
                                     if let Ok(Some(_)) = child.try_wait() {
-                                        return;
+                                        break;
                                     }
                                     std::thread::sleep(Duration::from_millis(50));
                                 }
                             }
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            kill_sidecar(&mut child);
                         }
                     }
                 }
             }
         });
+}
+
+fn kill_sidecar(child: &mut Child) {
+    #[cfg(target_os = "linux")]
+    {
+        // The supervisor and its descendants share a private process group.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn default_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -278,6 +320,12 @@ fn spawn_sidecar(
     // and the engine's cwd-relative defaults (its `logs` directory among them)
     // have no home. Run it from the data directory instead.
     command.current_dir(data_dir);
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
 
     // The engine is a console-subsystem binary. Launched from this GUI-subsystem
     // shell it would otherwise get a console window of its own — and closing that

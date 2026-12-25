@@ -66,16 +66,37 @@ EOF
   exit 1
 fi
 
+# Check every mandatory source before changing staging, including reused builds.
+for required in \
+  conf/models \
+  internal/ingestion/pipeline/template \
+  internal/ingestion/knowledge_compile/templates; do
+  if [ ! -d "$repo_root/$required" ]; then
+    echo "stage-resources: required directory $required is missing; prepare resources before packaging" >&2
+    exit 1
+  fi
+done
+# Keep the model list aligned with internal/common.DeepDocModelFiles.
+for required in \
+  conf/system_settings.json \
+  internal/rag/res/deepdoc/det.ort \
+  internal/rag/res/deepdoc/layout.ort \
+  internal/rag/res/deepdoc/tsr.ort \
+  internal/rag/res/deepdoc/rec.ort \
+  internal/rag/res/deepdoc/ocr.res \
+  deps/cl100k_base.tiktoken; do
+  if [ ! -f "$repo_root/$required" ] || [ ! -s "$repo_root/$required" ]; then
+    echo "stage-resources: required resource $required is missing or empty; prepare dependencies before packaging" >&2
+    exit 1
+  fi
+done
+
 # The engine also reads its configuration directory at start: conf/models is
 # fatal when missing, and conf/system_settings.json seeds the defaults. It is part
 # of the repository and small (1.7 MB), so it is re-synced on every build instead
 # of being fingerprinted.
 stage_conf() {
   local conf_src="$repo_root/conf" conf_dest="$here/src-tauri/conf"
-  if [ ! -d "$conf_src" ]; then
-    echo "stage-resources: warning: $conf_src is missing; the packaged app cannot load model providers" >&2
-    return 0
-  fi
   mkdir -p "$conf_dest"
   if command -v rsync >/dev/null 2>&1; then
     rsync -a --delete "$conf_src/" "$conf_dest/"
@@ -113,10 +134,6 @@ copy_templates() {
 # not part of the bundle.
 stage_deepdoc() {
   local model_src="$repo_root/internal/rag/res/deepdoc" model_dest="$here/src-tauri/deepdoc"
-  if [ ! -d "$model_src" ]; then
-    echo "stage-resources: warning: $model_src is missing; the packaged app cannot start (DeepDoc is required)" >&2
-    return 0
-  fi
   mkdir -p "$model_dest"
   if command -v rsync >/dev/null 2>&1; then
     rsync -a --delete --exclude=.cache "$model_src/" "$model_dest/"
@@ -137,10 +154,6 @@ stage_deepdoc() {
 # already staged above under their own directory.
 stage_deps() {
   local deps_src="$repo_root/deps" deps_dest="$here/src-tauri/deps"
-  if [ ! -d "$deps_src" ]; then
-    echo "stage-resources: warning: $deps_src is missing; tokenization will fail at startup" >&2
-    return 0
-  fi
   # Exactly the files the counters open, at the paths they look for. The rest of
   # the downloaded tree (model cards, merges, configs, and the InfiniFlow/deepdoc
   # copy of the weights staged above) is 18 MB of metadata the engine never reads.

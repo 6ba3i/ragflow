@@ -1,7 +1,7 @@
 // The Linux shell keeps stdin open for the lifetime of the window.
 import { spawn } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
-import { cp, readFile, rename, rm } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -23,9 +23,12 @@ const [engine, readyFile, ...args] = process.argv.slice(2);
 const pending = readyFile + '.engine';
 const apiPort = '19391';
 process.umask(0o077);
-await cp(new URL('./res/', import.meta.url), 'internal/rag/res', {
-  recursive: true, force: false,
-});
+await mkdir('internal/rag/res', { recursive: true });
+for (const name of ['ner.json', 'synonym.json']) {
+  const target = path.join('internal/rag/res', name);
+  await copyFile(new URL(`./res/${name}`, import.meta.url), `${target}.tmp`);
+  await rename(`${target}.tmp`, target);
+}
 await rm(pending, { force: true });
 const child = spawn(engine, [...args, '--port', apiPort, '--ui-ready-file', pending], {
   stdio: ['ignore', 'inherit', 'inherit'],
@@ -45,7 +48,8 @@ function stop() {
   void bridge?.shutdown();
   if (child.exitCode === null && !child.signalCode) {
     child.kill('SIGTERM');
-    setTimeout(() => child.kill('SIGKILL'), 8000).unref();
+    // The Go API allows thirty seconds to finish its outstanding requests.
+    setTimeout(() => child.kill('SIGKILL'), 35000).unref();
   }
 }
 
