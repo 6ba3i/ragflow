@@ -112,6 +112,21 @@ function eventText(event?: BridgeEvent) {
   );
 }
 
+function retireRequests(events: BridgeEvent[], status?: string) {
+  const remaining = events.filter(
+    (row) => !['approval_request', 'user_input_request'].includes(row.type),
+  );
+  if (!status) return remaining;
+  return remaining.map((row) =>
+    row.type === 'tool_started' &&
+    ['running', 'pending', 'in_progress', 'inProgress'].includes(
+      row.status ?? '',
+    )
+      ? { ...row, status }
+      : row,
+  );
+}
+
 function appendEvent(events: BridgeEvent[], event: BridgeEvent) {
   if (event.type === 'protocol_event' || event.type === 'native_thread_started')
     return events;
@@ -121,8 +136,14 @@ function appendEvent(events: BridgeEvent[], event: BridgeEvent) {
     );
   }
   if (['cancel_requested', 'turn_completed', 'terminal'].includes(event.type)) {
-    events = events.filter(
-      (row) => !['approval_request', 'user_input_request'].includes(row.type),
+    const cancelled = ['cancelled', 'interrupted'].includes(event.status ?? '');
+    events = retireRequests(
+      events,
+      cancelled
+        ? 'cancelled'
+        : event.type === 'terminal'
+          ? 'stopped'
+          : undefined,
     );
   }
   if (event.type === 'tool_update' && event.itemId) {
@@ -242,6 +263,7 @@ export default function HarnessDemo() {
   const [events, setEvents] = useState<BridgeEvent[]>([]);
   const [busy, setBusy] = useState(false);
   const chatScroll = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
   const composer = useRef<HTMLTextAreaElement>(null);
   const cursor = useRef(0);
   const activeInput = useRef<AbortController | null>(null);
@@ -264,6 +286,7 @@ export default function HarnessDemo() {
     startup?.context &&
     !events.some((row) => row.type === 'turn_completed');
   const [message, setMessage] = useState('');
+  const [pendingText, setPendingText] = useState('');
   const canSend = ready && !busy && !working && !!message.trim();
   const [error, setError] = useState('');
   const [memoryIds, setMemoryIds] = useState<string[]>([]);
@@ -426,7 +449,8 @@ export default function HarnessDemo() {
 
   useEffect(() => {
     const element = chatScroll.current;
-    if (element) element.scrollTop = element.scrollHeight;
+    if (element && followLatest.current)
+      element.scrollTop = element.scrollHeight;
   }, [events, view, busy]);
 
   useEffect(() => {
@@ -443,9 +467,13 @@ export default function HarnessDemo() {
         await consumeEvents(sessionId, capability, signal);
       } catch (cause) {
         if (signal.aborted) return;
-        if (cause instanceof Error && cause.name === 'SessionClosed') {
+        if (
+          cause instanceof Error &&
+          ['SessionClosed', 'ReplayExpired'].includes(cause.name)
+        ) {
           setStreamError(cause.message);
-          setSession(undefined);
+          if (cause.name === 'SessionClosed') setSession(undefined);
+          setEvents((current) => retireRequests(current, 'disconnected'));
           setTurnActive(false);
           return;
         }
@@ -465,6 +493,17 @@ export default function HarnessDemo() {
     return () => activeInput.current?.abort();
   }, [sessionId]);
 
+  const hasUnsavedText = Boolean(message || pendingText || unsaved);
+  useEffect(() => {
+    if (!hasUnsavedText) return;
+    function warn(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasUnsavedText]);
+
   async function closeSession() {
     if (sessionId) {
       try {
@@ -475,22 +514,23 @@ export default function HarnessDemo() {
       } catch (cause) {
         if (cause instanceof Error && 'closed' in cause && cause.closed) {
           setUnsaved(cause.message);
+          setEvents((current) => retireRequests(current, 'stopped'));
           setSession(undefined);
           setTurnActive(false);
           return false;
         }
-        setError(
-          cause instanceof Error ? cause.message : 'Could not end session',
-        );
-        return false;
+        if (
+          !(cause instanceof Error && 'status' in cause && cause.status === 404)
+        ) {
+          setError(
+            cause instanceof Error ? cause.message : 'Could not end session',
+          );
+          return false;
+        }
       }
     }
     setSession(undefined);
-    setEvents((current) =>
-      current.filter(
-        (row) => !['approval_request', 'user_input_request'].includes(row.type),
-      ),
-    );
+    setEvents((current) => retireRequests(current, 'stopped'));
     setTurnActive(false);
     setStreamError('');
     cursor.current = 0;
@@ -507,10 +547,8 @@ export default function HarnessDemo() {
   async function startSession(target: Entry | ProviderName) {
     if (!canSwitch || !bridge) return;
     if (
-      unsaved &&
-      !window.confirm(
-        'The last save failed. Leave this transcript and discard unsaved text?',
-      )
+      hasUnsavedText &&
+      !window.confirm('Leave this chat and discard unsaved text?')
     )
       return;
     setChoosing(false);
@@ -521,6 +559,7 @@ export default function HarnessDemo() {
       return;
     }
     setView('home');
+    followLatest.current = true;
     try {
       if (typeof target === 'string') {
         const { sessionId } = await bridgeRequest<{ sessionId: string }>(
@@ -567,6 +606,7 @@ export default function HarnessDemo() {
       }
       setModels(undefined);
       setUnsaved('');
+      setPendingText('');
       setMessage('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not open chat.');
@@ -590,10 +630,10 @@ export default function HarnessDemo() {
       throw Object.assign(
         new Error(
           response.status === 409
-            ? 'Event history expired. Open a new chat.'
+            ? 'Event history expired. End this session and reopen the saved chat.'
             : 'Session unavailable. Reconnect and open a new chat.',
         ),
-        { name: 'SessionClosed' },
+        { name: response.status === 409 ? 'ReplayExpired' : 'SessionClosed' },
       );
     }
     if (!response.ok || !response.body) throw new Error('Event stream failed');
@@ -680,10 +720,16 @@ export default function HarnessDemo() {
   }
 
   async function sendMessage() {
-    if (!canSend) return;
+    if (!canSend || activeInput.current) return;
+    if (
+      pendingText &&
+      !window.confirm('Discard the unconfirmed message and send the new draft?')
+    )
+      return;
     const sent = message.trim();
     const controller = new AbortController();
     activeInput.current = controller;
+    setPendingText(message);
     setMessage('');
     setSending(true);
     setError('');
@@ -697,11 +743,17 @@ export default function HarnessDemo() {
         }),
         signal: controller.signal,
       });
+      if (!controller.signal.aborted) setPendingText('');
     } catch (cause) {
       if (!controller.signal.aborted) {
-        setError(cause instanceof Error ? cause.message : 'Message failed');
+        setError(
+          cause instanceof Error && 'status' in cause
+            ? cause.message
+            : 'Delivery is uncertain. Check the conversation before sending again.',
+        );
       }
     } finally {
+      if (activeInput.current === controller) activeInput.current = null;
       if (!controller.signal.aborted) setSending(false);
     }
   }
@@ -929,7 +981,17 @@ export default function HarnessDemo() {
                           Memory
                         </button>
                       </div>
-                      <div className="chat-scroll" ref={chatScroll}>
+                      <div
+                        className="chat-scroll"
+                        ref={chatScroll}
+                        onScroll={({ currentTarget }) => {
+                          followLatest.current =
+                            currentTarget.scrollHeight -
+                              currentTarget.scrollTop -
+                              currentTarget.clientHeight <
+                            48;
+                        }}
+                      >
                         <div className="chat-thread">
                           {!sessionId && !events.length && (
                             <div className="placeholder-card">
@@ -1072,13 +1134,18 @@ export default function HarnessDemo() {
                             value={message}
                             onChange={(event) => setMessage(event.target.value)}
                             onKeyDown={(event) => {
+                              if (
+                                event.nativeEvent.isComposing ||
+                                event.keyCode === 229
+                              )
+                                return;
                               if (event.key === 'Enter' && !event.shiftKey) {
                                 event.preventDefault();
                                 void sendMessage();
                               }
                             }}
                             placeholder={`Message ${providerLabels[selectedProvider]}…`}
-                            disabled={!ready}
+                            readOnly={!ready}
                           />
                           <div className="composer-foot">
                             <div className="composer-left">
@@ -1139,6 +1206,34 @@ export default function HarnessDemo() {
                           </div>
                         </div>
                         {streamError && <div role="status">{streamError}</div>}
+                        {pendingText && !sending && (
+                          <div className="info-note">
+                            <details>
+                              <summary>
+                                Previous message was not confirmed
+                              </summary>
+                              <p className="whitespace-pre-wrap break-words">
+                                {pendingText}
+                              </p>
+                            </details>
+                            <button
+                              className="btn ghost sm"
+                              disabled={!!message}
+                              onClick={() => {
+                                setMessage(pendingText);
+                                setPendingText('');
+                              }}
+                            >
+                              Restore draft
+                            </button>
+                            <button
+                              className="btn ghost sm"
+                              onClick={() => setPendingText('')}
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        )}
                         {sessionId && models?.error && (
                           <div className="info-note" role="alert">
                             {models.error}{' '}
