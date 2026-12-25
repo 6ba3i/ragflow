@@ -15,7 +15,7 @@ To build the Debian package, prepare the Go desktop native libraries, model asse
 bash desktop/build.sh --release-size --bundles deb
 ```
 
-The Linux harness package is version 0.4.0 and lands in `desktop/src-tauri/target/release/bundle/deb/`. The build compiles a separate frontend in `.cache/ragflow-harness-web` and links the source revision into the Go engine. Tauri supplies its package version at launch. Use `--no-engine` only with a previously built native engine that embeds the intended UI revision and bridge port. Source edits do not update an installed package. On the local Harnesses screen, compare the UI build, bridge build and workspace ID before diagnosing missing chats. The ID identifies a data directory without printing its full path. Check its version and checksum before replacing an existing installation.
+The Linux harness package is version 0.4.1 and lands in `desktop/src-tauri/target/release/bundle/deb/`. The build compiles a separate frontend in `.cache/ragflow-harness-web` and links the source revision into the Go engine. Tauri supplies its package version at launch. Use `--no-engine` only with a previously built native engine that embeds the intended UI revision and bridge port. Source edits do not update an installed package. On the local Harnesses screen, compare the UI build, bridge build and workspace ID before diagnosing missing chats. The ID identifies a data directory without printing its full path. Check its version and checksum before replacing an existing installation.
 
 Native Linux builds open the integrated harness. Other native platforms keep the ordinary Knowledge home because their shell does not yet start the harness bridge. Browser previews retain the harness home.
 
