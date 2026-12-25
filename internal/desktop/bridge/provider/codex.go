@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -287,6 +288,50 @@ func (a *codex) handle(message map[string]any) {
 			delete(a.proposals, itemID)
 		}
 		a.mu.Unlock()
+		if kind == "collabAgentToolCall" {
+			status := "running"
+			if method == "item/completed" {
+				status = codexAgentCallStatus(text(item["status"]))
+			}
+			states := object(item["agentsStates"])
+			for _, value := range array(item["receiverThreadIds"]) {
+				id := text(value)
+				if id == "" {
+					continue
+				}
+				state := object(states[id])
+				childStatus := status
+				if text(state["status"]) != "" {
+					childStatus = codexAgentStatus(text(state["status"]))
+				}
+				fields := Event{"agentId": id, "parentToolId": itemID, "status": childStatus, "turnId": turn}
+				if role := text(item["tool"]); role != "" {
+					fields["name"] = role
+				}
+				if message := text(state["message"]); message != "" && len(message) <= 500 {
+					fields["activity"] = message
+				}
+				emit(a.c, "agent_update", fields)
+			}
+		}
+		if kind == "subAgentActivity" {
+			id := text(item["agentThreadId"])
+			if id != "" {
+				name := filepath.Base(text(item["agentPath"]))
+				status := "running"
+				switch text(item["kind"]) {
+				case "interrupted":
+					status = "interrupted"
+				case "completed":
+					status = "completed"
+				}
+				fields := Event{"agentId": id, "status": status, "turnId": turn}
+				if name != "." && name != "" {
+					fields["name"] = name
+				}
+				emit(a.c, "agent_update", fields)
+			}
+		}
 		if method == "item/completed" {
 			a.complete(item, turn)
 		}
@@ -299,6 +344,9 @@ func (a *codex) handle(message map[string]any) {
 				status = text(item["status"])
 			}
 			tool := text(item["tool"])
+			if kind == "collabAgentToolCall" {
+				tool = "Agent delegation"
+			}
 			if tool == "" {
 				tool = kind
 			}
@@ -366,6 +414,40 @@ func (a *codex) handle(message map[string]any) {
 		}
 	default:
 		emit(a.c, "protocol_event", Event{"method": method})
+	}
+}
+
+func codexAgentCallStatus(status string) string {
+	switch status {
+	case "completed":
+		return "completed"
+	case "failed":
+		return "failed"
+	case "interrupted":
+		return "interrupted"
+	default:
+		return "running"
+	}
+}
+
+func codexAgentStatus(status string) string {
+	switch status {
+	case "pendingInit":
+		return "pending"
+	case "running":
+		return "running"
+	case "interrupted":
+		return "interrupted"
+	case "completed":
+		return "completed"
+	case "errored":
+		return "failed"
+	case "shutdown":
+		return "cancelled"
+	case "notFound":
+		return "unknown"
+	default:
+		return "running"
 	}
 }
 
