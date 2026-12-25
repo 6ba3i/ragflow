@@ -88,7 +88,9 @@ export function createChatStore(home) {
     if (chat?.id !== id || typeof chat.provider !== 'string' ||
         typeof chat.createdAt !== 'string' || !Number.isFinite(Date.parse(chat.createdAt)) ||
         !Array.isArray(chat.messages) || chat.messages.length > 512 ||
-        chat.messages.some(item => !['user', 'assistant'].includes(item?.role) || typeof item.text !== 'string') ||
+        chat.messages.some(item => !['user', 'assistant'].includes(item?.role) || typeof item.text !== 'string' ||
+          (item.decisions !== undefined && (!Array.isArray(item.decisions) || item.decisions.length > 32 ||
+            item.decisions.some(d => typeof d?.status !== 'string' || (d.outcome != null && typeof d.outcome !== 'string'))))) ||
         (chat.nativeId !== undefined && (typeof chat.nativeId !== 'string' || !chat.nativeId || chat.nativeId.length > 1024))) {
       throw failure(409, 'Invalid saved chat');
     }
@@ -134,6 +136,30 @@ export function createChatStore(home) {
     let committed = 0;
     let limitError;
     const actions = new Map();
+    function save(checkpointTurn) {
+      if (limitError) return writes.then(() => ({ error: limitError }));
+      if (committed === revision && !checkpointTurn) return;
+      // Until settlement, a crash must leave an incomplete turn and the original resume identity.
+      const target = revision;
+      const identity = session.context ? chat : {nativeId: session.nativeId, model: session.savedModel};
+      const content = JSON.stringify({
+        id, provider, createdAt, nativeId: identity?.nativeId, model: identity?.model,
+        messages: checkpointTurn ? messages.map(row => row.turnId === checkpointTurn
+          ? { ...row, status: 'interrupted' } : row) : messages,
+      });
+      writes = writes.then(async () => {
+        if (!checkpointTurn && committed === target) return;
+        try {
+          await directory(root);
+          await atomicWrite(path.join(root, id + '.json'), content);
+          if (!checkpointTurn) committed = target;
+          return { saved: true };
+        } catch {
+          return { error: 'Could not save chat. Check the desktop data folder.' };
+        }
+      });
+      return writes;
+    }
     return (event, turnId) => {
       // Keep outcomes only. Never store native arguments, questions or reusable decisions.
       if (event.type === 'request_resolved' && event.kind === 'approval' && turnId) {
@@ -143,6 +169,7 @@ export function createChatStore(home) {
         (user.decisions ??= []).push(decision);
         if (event.status === 'approved' && event.itemId) actions.set(event.itemId, decision);
         revision++;
+        return save(turnId);
       }
       if (event.type === 'tool_update' && actions.has(event.itemId) &&
           ['completed', 'failed', 'declined', 'cancelled'].includes(event.status)) {
@@ -162,21 +189,7 @@ export function createChatStore(home) {
             if (message.turnId === turnId) message.status = status;
           }
         }
-        if (committed === revision) return;
-        const target = revision;
-        const content = JSON.stringify({id, provider, createdAt, messages, nativeId: session.nativeId, model: session.savedModel});
-        writes = writes.then(async () => {
-          if (committed === target) return;
-          try {
-            await directory(root);
-            await atomicWrite(path.join(root, id + '.json'), content);
-            committed = target;
-            return { saved: true };
-          } catch {
-            return { error: 'Could not save chat. Check the desktop data folder.' };
-          }
-        });
-        return writes;
+        return save();
       }
       if (limitError || !turnId || !['user_message','assistant_delta','assistant_message'].includes(event.type)
           || typeof event.text !== 'string') return;
@@ -193,6 +206,7 @@ export function createChatStore(home) {
       else messages.push({ id: key, turnId, role, text: event.text,
         ...(role === 'user' && { submissionId: event.submissionId, fingerprint: session.submission?.fingerprint }) });
       revision++;
+      if (role === 'user') return save(turnId);
     };
   }
   return { get, list, recorder };

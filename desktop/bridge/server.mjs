@@ -359,11 +359,10 @@ function publish(session, type, data = {}) {
   // A failed first turn must not replace the original thread with an empty one.
   if (session.context && type === 'turn_completed') {
     if (!['completed', 'end_turn'].includes(event.status)) {
-      session.saveError = 'Continuation did not finish. The previous snapshot was preserved.';
-      failSession(session, session.saveError);
-      return;
+      failSession(session, 'Continuation did not finish. The original session was preserved.');
+    } else {
+      session.context = undefined;
     }
-    session.context = undefined;
   }
   if (type === 'terminal') return;
   const saving = session.record?.(event, managedTurn);
@@ -412,15 +411,10 @@ async function finishSession(session, reason, code = null, signal = null) {
       if (!['ENOTEMPTY', 'ENOENT'].includes(error.code)) process.stderr.write('Could not clean run directory\n');
     });
   await session.saving;
-  // Retry a dirty revision once on close. Do not replace a failed continuation.
-  if (session.context && session.turn) {
-    session.saveError = 'Continuation interrupted. The previous snapshot was preserved.';
-  } else if (!session.context) {
-    const result = await session.record?.({ type: 'terminal' }, session.turn);
-    if (result) {
-      session.saveError = result.error;
-      if (result.saved) publish(session, 'history_changed');
-    }
+  const result = await session.record?.({ type: 'terminal' }, session.turn);
+  if (result) {
+    session.saveError = result.error;
+    if (result.saved) publish(session, 'history_changed');
   }
   session.finished = true;
   setTimeout(() => sessions.delete(session.id), 60_000).unref();
@@ -687,6 +681,10 @@ function cancelSession(session) {
   if (session.finished || session.stopping || !session.turn || session.cancelTimer) return;
   const turn = session.turn;
   publish(session, 'cancel_requested');
+  if (session.submission?.state === 'accepted') {
+    publish(session, 'turn_completed', {status: 'cancelled'});
+    return;
+  }
   try { session.adapter.cancel(); } catch { return failSession(session, "Cancellation failed"); }
   session.cancelTimer = setTimeout(() => {
     if (!session.finished && session.turn === turn) failSession(session, 'cancellation deadline exceeded');
@@ -977,6 +975,12 @@ async function handle(req, res) {
       session.submissions.set(id, submission);
       publish(session, 'user_message', { text: body.message, turnId: turn, submissionId: id });
       try {
+        if (session.record) {
+          await session.saving;
+          if (session.saveError) throw new Error('Message was not sent. ' + session.saveError);
+        }
+        if (session.stopping || session.failing || session.turn !== turn || session.cancelTimer ||
+            !currentDevice(req)) throw new Error('Dispatch cancelled before the message was sent.');
         submission.state = 'dispatched';
         await session.adapter.input(input);
       } catch (error) {
