@@ -22,6 +22,11 @@ type acpPending struct {
 	deny func() error
 }
 
+type acpChild struct {
+	parent, name, description, status, turn string
+	parentTool                              string
+}
+
 type acp struct {
 	c                                     Config
 	p                                     *process
@@ -32,10 +37,11 @@ type acp struct {
 	models                                Event
 	tools                                 map[string]*acpProposal
 	pending                               map[string]acpPending
+	children                              map[string]acpChild
 }
 
 func startACP(ctx context.Context, c Config) (Client, error) {
-	a := &acp{c: c, ctx: ctx, tools: map[string]*acpProposal{}, pending: map[string]acpPending{}}
+	a := &acp{c: c, ctx: ctx, tools: map[string]*acpProposal{}, pending: map[string]acpPending{}, children: map[string]acpChild{}}
 	started := make(chan struct{})
 	p, err := launch(ctx, c, c.Args, func(message map[string]any) { <-started; a.handle(message) }, nil)
 	if err != nil {
@@ -49,7 +55,7 @@ func startACP(ctx context.Context, c Config) (Client, error) {
 
 func (a *acp) initialize() {
 	info, err := a.p.request(a.ctx, "initialize", map[string]any{
-		"protocolVersion": 1, "clientCapabilities": map[string]any{},
+		"protocolVersion": 1, "clientCapabilities": map[string]any{"subagents": map[string]any{}},
 		"clientInfo": map[string]any{"name": "ragflow-desktop-harness", "version": "0.1.0"},
 	}, false)
 	if err != nil {
@@ -290,25 +296,43 @@ func (a *acp) handle(message map[string]any) {
 		emit(a.c, "protocol_event", Event{"method": method})
 		return
 	}
-	a.mu.Lock()
-	session, active, ready := a.session, a.active, a.ready
-	a.mu.Unlock()
-	if session != "" && text(params["sessionId"]) != session {
-		return
-	}
+	sessionID := text(params["sessionId"])
 	update := object(params["update"])
 	kind := text(update["sessionUpdate"])
+	a.mu.Lock()
+	session, active, ready := a.session, a.active, a.ready
+	child, isChild := a.children[sessionID]
+	a.mu.Unlock()
+	if session != "" && sessionID != session && !isChild {
+		return
+	}
 	if kind == "config_option_update" {
+		if sessionID != session {
+			return
+		}
 		a.updateModels(update)
+		return
+	}
+	if kind == "subagent_update" {
+		a.subagent(sessionID, update)
 		return
 	}
 	if !ready && a.c.ResumeID != "" {
 		return
 	}
+	turn := active
+	agentID, parentAgentID, parentToolID := "", "", ""
+	if isChild {
+		turn, agentID, parentAgentID, parentToolID = child.turn, sessionID, child.parent, child.parentTool
+	}
 	switch kind {
 	case "agent_message_chunk":
+		if isChild {
+			emit(a.c, "agent_update", Event{"agentId": agentID, "parentAgentId": parentAgentID,
+				"parentToolId": parentToolID, "turnId": turn, "status": child.status, "activity": "Writing response"})
+		}
 		content := object(update["content"])
-		if content["type"] != "text" {
+		if isChild || content["type"] != "text" {
 			return
 		}
 		a.mu.Lock()
@@ -331,7 +355,16 @@ func (a *acp) handle(message map[string]any) {
 		if status == "" {
 			status = "running"
 		}
-		fields := Event{"itemId": update["toolCallId"], "turnId": active, "status": status}
+		fields := Event{"itemId": update["toolCallId"], "turnId": turn, "status": status}
+		if isChild {
+			fields["agentId"] = agentID
+			title := text(update["title"])
+			if title != "" {
+				emit(a.c, "agent_update", Event{"agentId": agentID, "parentAgentId": parentAgentID,
+					"parentToolId": parentToolID, "turnId": turn, "name": child.name,
+					"description": child.description, "status": child.status, "activity": title})
+			}
+		}
 		if kind == "tool_call" {
 			tool := text(update["title"])
 			if tool == "" {
@@ -348,10 +381,78 @@ func (a *acp) handle(message map[string]any) {
 		if title == "" {
 			title = "plan update"
 		}
-		emit(a.c, "progress", Event{"title": title})
+		if isChild {
+			emit(a.c, "agent_update", Event{"agentId": agentID, "parentAgentId": parentAgentID,
+				"parentToolId": parentToolID, "turnId": turn, "name": child.name,
+				"description": child.description, "status": child.status, "activity": title})
+		} else {
+			emit(a.c, "progress", Event{"title": title})
+		}
 	default:
 		emit(a.c, "protocol_event", Event{"method": kind})
 	}
+}
+
+func (a *acp) subagent(parent string, update map[string]any) {
+	id := text(update["sessionId"])
+	if id == "" || len(id) > 1024 || len(update) > 32 {
+		return
+	}
+	a.mu.Lock()
+	child := a.children[id]
+	if parent == a.session {
+		child.parent = parent
+	} else {
+		parentChild, ok := a.children[parent]
+		if !ok {
+			a.mu.Unlock()
+			return
+		}
+		child.turn = parentChild.turn
+	}
+	if child.turn == "" {
+		child.turn = a.active
+		child.parent = parent
+	}
+	if title, ok := update["title"].(string); ok {
+		child.name = clipped(title, 200)
+	}
+	if description, ok := update["description"].(string); ok {
+		child.description = clipped(description, 2000)
+	}
+	meta := object(update["_meta"])
+	if child.name == "" && a.c.Provider == "codebuddy" {
+		child.name = clipped(text(meta["codebuddy.ai/subagentType"]), 200)
+	}
+	if value, ok := meta["codebuddy.ai/parentToolCallId"].(string); ok && len(value) <= 1024 {
+		child.parentTool = value
+	}
+	if state := text(object(update["state"])["state"]); state != "" {
+		switch state {
+		case "running":
+			child.status = "running"
+		case "idle":
+			child.status = "idle"
+		case "requires_action":
+			child.status = "pending"
+		case "unknown":
+			child.status = "unknown"
+		}
+	}
+	if parent == a.session && a.active != "" {
+		child.turn = a.active
+	}
+	if child.status == "" {
+		child.status = "running"
+	}
+	if len(a.children) >= 64 && a.children[id].turn == "" {
+		a.mu.Unlock()
+		return
+	}
+	a.children[id] = child
+	a.mu.Unlock()
+	emit(a.c, "agent_update", Event{"agentId": id, "parentAgentId": child.parent, "parentToolId": child.parentTool,
+		"turnId": child.turn, "name": child.name, "description": child.description, "status": child.status})
 }
 
 func (a *acp) remember(update map[string]any) {
