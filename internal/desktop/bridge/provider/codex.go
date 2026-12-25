@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -301,7 +302,16 @@ func (a *codex) handle(message map[string]any) {
 			if tool == "" {
 				tool = kind
 			}
-			emit(a.c, event, Event{"itemId": itemID, "turnId": turn, "tool": tool, "status": status})
+			fields := Event{"itemId": itemID, "turnId": turn, "tool": tool, "status": status}
+			if kind == "commandExecution" {
+				if code, ok := item["exitCode"].(float64); ok && code == math.Trunc(code) && code >= math.MinInt32 && code <= math.MaxInt32 {
+					fields["exitCode"] = int64(code)
+				}
+				if duration, ok := item["durationMs"].(float64); ok && duration >= 0 && duration <= 1<<53-1 {
+					fields["durationMs"] = duration
+				}
+			}
+			emit(a.c, event, fields)
 		}
 	case "item/mcpToolCall/progress":
 		emit(a.c, "tool_update", Event{"itemId": params["itemId"], "turnId": params["turnId"], "status": "running"})
