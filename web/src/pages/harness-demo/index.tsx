@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -169,16 +170,19 @@ function appendEvent(events: BridgeEvent[], event: BridgeEvent) {
     return [...events.slice(0, -1), event];
   }
   if (event.type === 'assistant_message' || event.type === 'assistant_delta') {
-    const index = event.itemId
-      ? events.findIndex(
-          (row) =>
-            row.itemId === event.itemId &&
-            row.turnId === event.turnId &&
-            row.type === 'assistant_message',
-        )
-      : last?.type === 'assistant_message'
+    const index =
+      last?.type === 'assistant_message' &&
+      last.turnId === event.turnId &&
+      last.itemId === event.itemId
         ? events.length - 1
-        : -1;
+        : event.itemId
+          ? events.findIndex(
+              (row) =>
+                row.itemId === event.itemId &&
+                row.turnId === event.turnId &&
+                row.type === 'assistant_message',
+            )
+          : -1;
     if (index >= 0) {
       const current = events[index];
       const text =
@@ -238,6 +242,62 @@ function NavButton({
   );
 }
 
+const ChatRow = memo(function ChatRow({
+  event,
+  selectedProvider,
+  respond,
+}: {
+  event: BridgeEvent;
+  selectedProvider: ProviderName;
+  respond: (path: string, body: object) => Promise<void>;
+}) {
+  return event.type === 'approval_request' ||
+    event.type === 'user_input_request' ? (
+    <NativeRequest event={event} respond={respond} />
+  ) : event.type === 'assistant_message' ? (
+    <div className="msg">
+      <div className="msg-avatar tone-blue">
+        {providerInitials[selectedProvider]}
+      </div>
+      <div className="msg-content">
+        <p className="whitespace-pre-wrap break-words">{event.text}</p>
+        {event.status && <small>Partial reply · {event.status}</small>}
+      </div>
+    </div>
+  ) : event.type === 'user_message' ? (
+    <div className="msg msg-user">
+      <div className="bubble-user">
+        {eventText(event)}
+        {event.status && <div>Incomplete turn · {event.status}</div>}
+      </div>
+    </div>
+  ) : event.error ? (
+    <div className="view-sub" role="alert">
+      {eventText(event)}
+    </div>
+  ) : event.type === 'turn_completed' && event.status === 'failed' ? (
+    <div role="alert">The harness could not finish this turn.</div>
+  ) : event.type === 'turn_completed' &&
+    !['completed', 'end_turn'].includes(event.status ?? '') ? (
+    <div role="status">Turn ended · {event.status ?? 'unknown'}</div>
+  ) : ['started', 'ready', 'turn_started', 'turn_completed'].includes(
+      event.type,
+    ) ? null : (
+    <div className="tool-card">
+      <div className="tool-head">
+        <span className="tool-name">
+          {event.tool || event.type.replaceAll('_', ' ')}
+        </span>
+        <span className="tool-arg">
+          {event.tool ? event.status : eventText(event)}
+        </span>
+      </div>
+    </div>
+  );
+});
+
+const MemoMemory = memo(MemoryWorkspace);
+
 export default function HarnessDemo() {
   const [view, setView] = useState<View>('home');
   const [attempt, setAttempt] = useState(0);
@@ -261,6 +321,8 @@ export default function HarnessDemo() {
   const sessionId = session?.capability === capability ? session.id : '';
   const [chatId, setChatId] = useState('');
   const [events, setEvents] = useState<BridgeEvent[]>([]);
+  const [showEarlier, setShowEarlier] = useState(false);
+  const firstVisible = showEarlier ? 0 : Math.max(0, events.length - 200);
   const [busy, setBusy] = useState(false);
   const chatScroll = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
@@ -291,7 +353,10 @@ export default function HarnessDemo() {
   const [error, setError] = useState('');
   const [memoryIds, setMemoryIds] = useState<string[]>([]);
   const [datasetText, setDatasetText] = useState('');
-  const datasetIds = [...new Set(datasetText.split(/[,\s]+/).filter(Boolean))];
+  const datasetIds = useMemo(
+    () => [...new Set(datasetText.split(/[,\s]+/).filter(Boolean))],
+    [datasetText],
+  );
   const [saveChat, setSaveChat] = useState(true);
   const [choosing, setChoosing] = useState(false);
   const [history, setHistory] = useState<Entry[]>();
@@ -442,6 +507,8 @@ export default function HarnessDemo() {
     return () => controller.abort();
   }, [attempt]);
 
+  const returnToChat = useCallback(() => setView('home'), []);
+
   function openMemory() {
     setMemoryVisited(true);
     setView('memory');
@@ -504,7 +571,7 @@ export default function HarnessDemo() {
     return () => window.removeEventListener('beforeunload', warn);
   }, [hasUnsavedText]);
 
-  async function closeSession() {
+  const closeSession = useCallback(async () => {
     if (sessionId) {
       try {
         await request(`/v1/sessions/${sessionId}`, {
@@ -536,7 +603,7 @@ export default function HarnessDemo() {
     cursor.current = 0;
     setHistoryVersion((n) => n + 1);
     return true;
-  }
+  }, [sessionId, authorization]);
 
   async function endChat() {
     setBusy(true);
@@ -544,76 +611,92 @@ export default function HarnessDemo() {
     setBusy(false);
   }
 
-  async function startSession(target: Entry | ProviderName) {
-    if (!canSwitch || !bridge) return;
-    if (
-      hasUnsavedText &&
-      !window.confirm('Leave this chat and discard unsaved text?')
-    )
-      return;
-    setChoosing(false);
-    setBusy(true);
-    setError('');
-    if (!(await closeSession())) {
-      setBusy(false);
-      return;
-    }
-    setView('home');
-    followLatest.current = true;
-    try {
-      if (typeof target === 'string') {
-        const { sessionId } = await bridgeRequest<{ sessionId: string }>(
-          '/v1/sessions',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              provider: target,
-              ...(bridge.local && { memoryIds, datasetIds, saveChat }),
-            }),
-          },
-        );
-        setEvents([]);
-        setSelectedProvider(target);
-        setChatId(sessionId);
-        setSession({ id: sessionId, capability });
-        setMemoryIds([]);
-        setDatasetText('');
-      } else {
-        const path = '/v1/chats/' + target.id;
-        let chat: Chat;
-        try {
-          chat = await bridgeRequest<Chat>(path + '/resume', {
-            method: 'POST',
-          });
-        } catch (cause) {
-          // Keep the transcript accessible when the agent is offline or open elsewhere.
-          chat = await bridgeRequest<Chat>(path);
-          setError(
-            cause instanceof Error ? cause.message : 'Could not resume chat.',
-          );
-        }
-        setEvents(
-          chat.messages.map(({ id, role, text, status }) => ({
-            id,
-            text,
-            status,
-            type: role === 'user' ? 'user_message' : 'assistant_message',
-          })),
-        );
-        setSelectedProvider(chat.provider);
-        setChatId(target.id);
-        if (chat.sessionId) setSession({ id: chat.sessionId, capability });
+  const startSession = useCallback(
+    async (target: Entry | ProviderName) => {
+      if (!canSwitch || !bridge) return;
+      if (
+        hasUnsavedText &&
+        !window.confirm('Leave this chat and discard unsaved text?')
+      )
+        return;
+      setChoosing(false);
+      setBusy(true);
+      setError('');
+      if (!(await closeSession())) {
+        setBusy(false);
+        return;
       }
-      setModels(undefined);
-      setUnsaved('');
-      setPendingText('');
-      setMessage('');
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not open chat.');
-    } finally {
-      setBusy(false);
-    }
-  }
+      setView('home');
+      followLatest.current = true;
+      try {
+        if (typeof target === 'string') {
+          const { sessionId } = await bridgeRequest<{ sessionId: string }>(
+            '/v1/sessions',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                provider: target,
+                ...(bridge.local && { memoryIds, datasetIds, saveChat }),
+              }),
+            },
+          );
+          setEvents([]);
+          setSelectedProvider(target);
+          setChatId(sessionId);
+          setSession({ id: sessionId, capability });
+          setMemoryIds([]);
+          setDatasetText('');
+        } else {
+          const path = '/v1/chats/' + target.id;
+          let chat: Chat;
+          try {
+            chat = await bridgeRequest<Chat>(path + '/resume', {
+              method: 'POST',
+            });
+          } catch (cause) {
+            // Keep the transcript accessible when the agent is offline or open elsewhere.
+            chat = await bridgeRequest<Chat>(path);
+            setError(
+              cause instanceof Error ? cause.message : 'Could not resume chat.',
+            );
+          }
+          setEvents(
+            chat.messages.map(({ id, role, text, status }) => ({
+              id,
+              text,
+              status,
+              type: role === 'user' ? 'user_message' : 'assistant_message',
+            })),
+          );
+          setSelectedProvider(chat.provider);
+          setChatId(target.id);
+          if (chat.sessionId) setSession({ id: chat.sessionId, capability });
+        }
+        setModels(undefined);
+        setShowEarlier(false);
+        setUnsaved('');
+        setPendingText('');
+        setMessage('');
+      } catch (cause) {
+        setError(
+          cause instanceof Error ? cause.message : 'Could not open chat.',
+        );
+      } finally {
+        setBusy(false);
+      }
+    },
+    [
+      bridge,
+      bridgeRequest,
+      canSwitch,
+      capability,
+      closeSession,
+      datasetIds,
+      hasUnsavedText,
+      memoryIds,
+      saveChat,
+    ],
+  );
 
   async function consumeEvents(id: string, token: string, signal: AbortSignal) {
     const response = await fetch(
@@ -642,54 +725,85 @@ export default function HarnessDemo() {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) throw new Error('Stream ended');
-      buffer += decoder.decode(value, { stream: true });
-      const records = buffer.split('\n\n');
-      buffer = records.pop() || '';
-      for (const record of records) {
-        const data = record
-          .split('\n')
-          .find((line) => line.startsWith('data: '));
-        if (!data || signal.aborted) continue;
-        const event = JSON.parse(data.slice(6)) as BridgeEvent;
-        if (!event.sequence || event.sequence <= cursor.current) continue;
-        cursor.current = event.sequence;
-        if (event.type === 'models') {
-          const { choices, currentModel, requestedModel, error } =
-            event as BridgeEvent & Models;
-          const counts = new Map<string, number>();
-          for (const { label } of choices)
-            counts.set(label, (counts.get(label) ?? 0) + 1);
-          setModels({
-            currentModel,
-            requestedModel,
-            error,
-            choices: choices.map((option) =>
-              (counts.get(option.label) ?? 0) > 1
-                ? { ...option, label: `${option.label} (${option.value})` }
-                : option,
-            ),
-          });
+    let pending: BridgeEvent | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function flush() {
+      clearTimeout(timer);
+      const delta = pending;
+      pending = undefined;
+      if (!delta || signal.aborted) return;
+      cursor.current = delta.sequence!;
+      setEvents((current) => appendEvent(current, delta));
+    }
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error('Stream ended');
+        buffer += decoder.decode(value, { stream: true });
+        const records = buffer.split('\n\n');
+        buffer = records.pop() || '';
+        for (const record of records) {
+          const data = record
+            .split('\n')
+            .find((line) => line.startsWith('data: '));
+          if (!data || signal.aborted) continue;
+          const event = JSON.parse(data.slice(6)) as BridgeEvent;
+          if (!event.sequence || event.sequence <= cursor.current) continue;
+          if (event.type === 'assistant_delta') {
+            if (
+              pending &&
+              pending.itemId === event.itemId &&
+              pending.turnId === event.turnId
+            ) {
+              pending.text = (pending.text ?? '') + (event.text ?? '');
+              pending.sequence = event.sequence;
+            } else {
+              flush();
+              pending = event;
+              timer = setTimeout(flush, 32);
+            }
+            continue;
+          }
+          flush();
+          cursor.current = event.sequence;
+          if (event.type === 'models') {
+            const { choices, currentModel, requestedModel, error } =
+              event as BridgeEvent & Models;
+            const counts = new Map<string, number>();
+            for (const { label } of choices)
+              counts.set(label, (counts.get(label) ?? 0) + 1);
+            setModels({
+              currentModel,
+              requestedModel,
+              error,
+              choices: choices.map((option) =>
+                (counts.get(option.label) ?? 0) > 1
+                  ? { ...option, label: `${option.label} (${option.value})` }
+                  : option,
+              ),
+            });
 
-          continue;
-        }
-        if (event.type === 'history_changed') {
-          setHistoryVersion((n) => n + 1);
-          continue;
-        }
-        if (event.type === 'turn_started' || event.type === 'user_message')
-          setTurnActive(true);
-        if (event.type === 'turn_completed' || event.type === 'terminal')
-          setTurnActive(false);
-        setEvents((current) => appendEvent(current, event));
-        if (event.type === 'terminal') {
-          if (event.error) setUnsaved(eventText(event));
-          setSession(undefined);
-          return;
+            continue;
+          }
+          if (event.type === 'history_changed') {
+            setHistoryVersion((n) => n + 1);
+            continue;
+          }
+          if (event.type === 'turn_started' || event.type === 'user_message')
+            setTurnActive(true);
+          if (event.type === 'turn_completed' || event.type === 'terminal')
+            setTurnActive(false);
+          setEvents((current) => appendEvent(current, event));
+          if (event.type === 'terminal') {
+            if (event.error) setUnsaved(eventText(event));
+            setSession(undefined);
+            return;
+          }
         }
       }
+    } finally {
+      flush();
+      reader.releaseLock();
     }
   }
 
@@ -758,14 +872,17 @@ export default function HarnessDemo() {
     }
   }
 
-  async function respond(path: string, body: object) {
-    if (!sessionId) throw new Error('Session disconnected');
-    await request(`/v1/sessions/${sessionId}/${path}`, {
-      method: 'POST',
-      headers: authorization,
-      body: JSON.stringify(body),
-    });
-  }
+  const respond = useCallback(
+    async (path: string, body: object) => {
+      if (!sessionId) throw new Error('Session disconnected');
+      await request(`/v1/sessions/${sessionId}/${path}`, {
+        method: 'POST',
+        headers: authorization,
+        body: JSON.stringify(body),
+      });
+    },
+    [sessionId, authorization],
+  );
 
   async function cancel() {
     if (!sessionId) return;
@@ -775,6 +892,32 @@ export default function HarnessDemo() {
       setError(cause instanceof Error ? cause.message : 'Cancellation failed');
     }
   }
+
+  const historyRows = useMemo(
+    () =>
+      history
+        ?.filter((row) => !sessionId || row.id !== chatId)
+        .map((row) => (
+          <button
+            key={row.id}
+            className={chatId === row.id ? 'convo-item active' : 'convo-item'}
+            disabled={!canSwitch}
+            title={
+              turnActive ? 'Finish or cancel the current turn first' : row.title
+            }
+            onClick={() => void startSession(row)}
+          >
+            <span className="convo-body">
+              <span className="convo-title">{row.title || 'Saved chat'}</span>
+              <span className="convo-snippet">
+                {providerLabels[row.provider] || row.provider} ·{' '}
+                {dayjs(row.createdAt).format('MMM D, HH:mm')}
+              </span>
+            </span>
+          </button>
+        )),
+    [history, sessionId, chatId, canSwitch, turnActive, startSession],
+  );
 
   function openKnowledge() {
     window.open(Routes.Datasets, '_blank', 'noopener');
@@ -896,36 +1039,7 @@ export default function HarnessDemo() {
                         ) : history?.length === 0 && !sessionId ? (
                           <p className="view-sub">No saved chats yet</p>
                         ) : null}
-                        {history
-                          ?.filter((row) => !sessionId || row.id !== chatId)
-                          .map((row) => (
-                            <button
-                              key={row.id}
-                              className={
-                                chatId === row.id
-                                  ? 'convo-item active'
-                                  : 'convo-item'
-                              }
-                              disabled={!canSwitch}
-                              title={
-                                turnActive
-                                  ? 'Finish or cancel the current turn first'
-                                  : row.title
-                              }
-                              onClick={() => void startSession(row)}
-                            >
-                              <span className="convo-body">
-                                <span className="convo-title">
-                                  {row.title || 'Saved chat'}
-                                </span>
-                                <span className="convo-snippet">
-                                  {providerLabels[row.provider] || row.provider}{' '}
-                                  ·{' '}
-                                  {dayjs(row.createdAt).format('MMM D, HH:mm')}
-                                </span>
-                              </span>
-                            </button>
-                          ))}
+                        {historyRows}
                       </>
                     ) : (
                       <p className="view-sub">
@@ -1010,78 +1124,22 @@ export default function HarnessDemo() {
                               </button>
                             </div>
                           )}
-                          {events.map((event) =>
-                            event.type === 'approval_request' ||
-                            event.type === 'user_input_request' ? (
-                              <NativeRequest
+                          {firstVisible > 0 && (
+                            <button
+                              className="btn ghost sm"
+                              onClick={() => setShowEarlier(true)}
+                            >
+                              Show earlier messages
+                            </button>
+                          )}
+                          {events.map((event, index) =>
+                            index < firstVisible && !event.requestId ? null : (
+                              <ChatRow
                                 key={event.id}
                                 event={event}
+                                selectedProvider={selectedProvider}
                                 respond={respond}
                               />
-                            ) : event.type === 'assistant_message' ? (
-                              <div className="msg" key={event.id}>
-                                <div className="msg-avatar tone-blue">
-                                  {providerInitials[selectedProvider]}
-                                </div>
-                                <div className="msg-content">
-                                  <p className="whitespace-pre-wrap break-words">
-                                    {event.text}
-                                  </p>
-                                  {event.status && (
-                                    <small>
-                                      Partial reply · {event.status}
-                                    </small>
-                                  )}
-                                </div>
-                              </div>
-                            ) : event.type === 'user_message' ? (
-                              <div className="msg msg-user" key={event.id}>
-                                <div className="bubble-user">
-                                  {eventText(event)}
-                                  {event.status && (
-                                    <div>Incomplete turn · {event.status}</div>
-                                  )}
-                                </div>
-                              </div>
-                            ) : event.error ? (
-                              <div
-                                key={event.id}
-                                className="view-sub"
-                                role="alert"
-                              >
-                                {eventText(event)}
-                              </div>
-                            ) : event.type === 'turn_completed' &&
-                              event.status === 'failed' ? (
-                              <div key={event.id} role="alert">
-                                The harness could not finish this turn.
-                              </div>
-                            ) : event.type === 'turn_completed' &&
-                              !['completed', 'end_turn'].includes(
-                                event.status ?? '',
-                              ) ? (
-                              <div key={event.id} role="status">
-                                Turn ended · {event.status ?? 'unknown'}
-                              </div>
-                            ) : [
-                                'started',
-                                'ready',
-                                'turn_started',
-                                'turn_completed',
-                              ].includes(event.type) ? null : (
-                              <div className="tool-card" key={event.id}>
-                                <div className="tool-head">
-                                  <span className="tool-name">
-                                    {event.tool ||
-                                      event.type.replaceAll('_', ' ')}
-                                  </span>
-                                  <span className="tool-arg">
-                                    {event.tool
-                                      ? event.status
-                                      : eventText(event)}
-                                  </span>
-                                </div>
-                              </div>
                             ),
                           )}
                           {sessionId &&
@@ -1613,14 +1671,14 @@ export default function HarnessDemo() {
                   Open Memory on the desktop using its loopback address.
                 </div>
               ) : (
-                <MemoryWorkspace
+                <MemoMemory
                   connected={!!bridge?.local}
                   local={!!bridge?.local}
                   request={bridgeRequest}
                   refresh={memoryRefresh}
                   selected={memoryIds}
                   onSelect={setMemoryIds}
-                  onBack={() => setView('home')}
+                  onBack={returnToChat}
                 />
               )}
             </div>

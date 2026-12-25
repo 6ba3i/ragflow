@@ -286,10 +286,13 @@ function publish(session, type, data = {}) {
   }
   session.sequence++;
   const frame = `id: ${event.id}\ndata: ${encoded}\n\n`;
-  session.events.push({ sequence: session.sequence, frame, bytes });
-  session.queueBytes += bytes;
-  while (session.queueBytes > LIMITS.queueBytes || session.events.length > 10000) {
-    session.queueBytes -= session.events.shift().bytes;
+  const frameBytes = Buffer.byteLength(frame);
+  session.events.set(session.sequence, { frame, bytes: frameBytes });
+  session.queueBytes += frameBytes;
+  while (session.queueBytes > LIMITS.queueBytes || session.events.size > 10000) {
+    const oldest = session.sequence - session.events.size + 1;
+    session.queueBytes -= session.events.get(oldest).bytes;
+    session.events.delete(oldest);
   }
   for (const stream of session.streams) {
     if (stream.writableLength > LIMITS.queueBytes) stream.destroy();
@@ -408,6 +411,11 @@ function attachProcess(session, onClose) {
     }
   });
   child.stderr.on('data', (chunk) => {
+    const now = performance.now();
+    if (now - session.stderrWindow >= 1000) {
+      session.stderrWindow = now;
+      session.stderrBytes = 0;
+    }
     session.stderrBytes += chunk.length;
     if (session.stderrBytes > LIMITS.stderrBytes) failSession(session, 'diagnostic limit exceeded');
   });
@@ -496,10 +504,11 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
     state: 'starting',
     sequence: 0,
     queueBytes: 0,
-    events: [],
+    events: new Map(),
     streams: new Set(),
     pendingApprovals: new Map(),
     stderrBytes: 0,
+    stderrWindow: performance.now(),
     finished: false,
     failing: false,
     turn: null,
@@ -777,7 +786,7 @@ async function handle(req, res) {
     if (!Number.isSafeInteger(since) || since < 0 || since > session.sequence) {
       return json(res, 400, { error: 'Invalid event cursor' });
     }
-    if (since + 1 < session.events[0]?.sequence) {
+    if (since < session.sequence - session.events.size) {
       return json(res, 409, { error: 'Event history expired. Start a new session.' });
     }
     res.writeHead(200, {
@@ -786,8 +795,8 @@ async function handle(req, res) {
       connection: 'keep-alive',
     });
     res.flushHeaders();
-    for (const event of session.events) {
-      if (event.sequence > since) res.write(event.frame);
+    for (let n = since + 1; n <= session.sequence; n++) {
+      res.write(session.events.get(n).frame);
     }
     if (session.finished) return res.end();
     session.wasAttached = true;
