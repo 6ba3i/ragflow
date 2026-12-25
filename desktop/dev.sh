@@ -69,7 +69,10 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-"$node_bin" desktop/bridge/server.mjs &
+bridge_bin="$repo_root/.cache/desktop-bridge-$ui_port"
+mkdir -p "$repo_root/.cache"
+go build -o "$bridge_bin" ./cmd/desktop-bridge
+"$bridge_bin" &
 bridge_pid=$!
 cd web
 "$node_bin" ./node_modules/vite/bin/vite.js --mode desktop --host 127.0.0.1 --port "$ui_port" --strictPort &
