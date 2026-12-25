@@ -179,8 +179,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const body = await response.text();
   const payload = body ? JSON.parse(body) : null;
   if (!response.ok) {
-    throw new Error(
-      payload?.error || `Bridge request failed (${response.status})`,
+    throw Object.assign(
+      new Error(payload?.error || `Bridge request failed (${response.status})`),
+      { closed: payload?.closed === true, status: response.status },
     );
   }
   return payload as T;
@@ -270,6 +271,7 @@ export default function HarnessDemo() {
   const [choosing, setChoosing] = useState(false);
   const [history, setHistory] = useState<Entry[]>();
   const [historyError, setHistoryError] = useState('');
+  const [unsaved, setUnsaved] = useState('');
   const savedChat = bridge?.local && history?.find((row) => row.id === chatId);
   const [historyVersion, setHistoryVersion] = useState(0);
   const [memoryRefresh, setMemoryRefresh] = useState(0);
@@ -324,9 +326,14 @@ export default function HarnessDemo() {
     if (!bridge?.local) return;
     const ctrl = new AbortController();
     setHistoryError('');
-    bridgeRequest<{ chats: Entry[] }>('/v1/chats', { signal: ctrl.signal })
+    bridgeRequest<{ chats: Entry[]; unreadable?: number }>('/v1/chats', {
+      signal: ctrl.signal,
+    })
       .then((result) => {
-        if (!ctrl.signal.aborted) setHistory(result.chats);
+        if (ctrl.signal.aborted) return;
+        setHistory(result.chats);
+        if (result.unreadable)
+          setHistoryError(`Unreadable chats: ${result.unreadable}.`);
       })
       .catch(() => {
         if (!ctrl.signal.aborted)
@@ -464,6 +471,12 @@ export default function HarnessDemo() {
           headers: authorization,
         });
       } catch (cause) {
+        if (cause instanceof Error && 'closed' in cause && cause.closed) {
+          setUnsaved(cause.message);
+          setSession(undefined);
+          setTurnActive(false);
+          return false;
+        }
         setError(
           cause instanceof Error ? cause.message : 'Could not end session',
         );
@@ -491,6 +504,13 @@ export default function HarnessDemo() {
 
   async function startSession(target: Entry | ProviderName) {
     if (!canSwitch || !bridge) return;
+    if (
+      unsaved &&
+      !window.confirm(
+        'The last save failed. Leave this transcript and discard unsaved text?',
+      )
+    )
+      return;
     setChoosing(false);
     setBusy(true);
     setError('');
@@ -543,6 +563,7 @@ export default function HarnessDemo() {
         if (chat.sessionId) setSession({ id: chat.sessionId, capability });
       }
       setModels(undefined);
+      setUnsaved('');
       setMessage('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not open chat.');
@@ -618,6 +639,7 @@ export default function HarnessDemo() {
           setTurnActive(false);
         setEvents((current) => appendEvent(current, event));
         if (event.type === 'terminal') {
+          if (event.error) setUnsaved(eventText(event));
           setSession(undefined);
           return;
         }
@@ -873,7 +895,7 @@ export default function HarnessDemo() {
                             </div>
                           </div>
                         </div>
-                        {savedChat && (
+                        {savedChat && !unsaved && (
                           <CopyTranscript
                             key={chatId}
                             id={chatId}
@@ -1086,6 +1108,12 @@ export default function HarnessDemo() {
                           </div>
                         </div>
                         {streamError && <div role="status">{streamError}</div>}
+                        {unsaved && (
+                          <div className="info-note" role="alert">
+                            {unsaved} Copy any unsaved text before leaving this
+                            chat.
+                          </div>
+                        )}
                         {error && eventText(events.at(-1)) !== error && (
                           <div
                             className="info-note"

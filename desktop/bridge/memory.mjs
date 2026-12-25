@@ -77,6 +77,7 @@ async function atomicWrite(location, content, create = false) {
 
 export function createChatStore(home) {
   const root = path.join(home, 'chats');
+  const summaries = new Map();
   const valid = id => typeof id === 'string' && /^session_[a-f0-9]{24}$/.test(id);
   async function get(id) {
     if (!valid(id)) throw failure(400, 'Invalid chat ID');
@@ -84,7 +85,9 @@ export function createChatStore(home) {
     const raw = await read(path.join(root, id + '.json'), MAX_BYTES * 7);
     if (!raw) throw failure(404, 'Saved chat unavailable');
     const chat = JSON.parse(raw);
-    if (chat?.id !== id || !Array.isArray(chat.messages) || chat.messages.length > 512 ||
+    if (chat?.id !== id || typeof chat.provider !== 'string' ||
+        typeof chat.createdAt !== 'string' || !Number.isFinite(Date.parse(chat.createdAt)) ||
+        !Array.isArray(chat.messages) || chat.messages.length > 512 ||
         chat.messages.some(item => !['user', 'assistant'].includes(item?.role) || typeof item.text !== 'string') ||
         (chat.nativeId !== undefined && (typeof chat.nativeId !== 'string' || !chat.nativeId || chat.nativeId.length > 1024))) {
       throw failure(409, 'Invalid saved chat');
@@ -95,38 +98,64 @@ export function createChatStore(home) {
   async function list() {
     await directory(root);
     const rows = [];
+    let unreadable = 0;
+    const present = new Set();
     for (const name of await readdir(root)) {
       if (!name.endsWith('.json') || !valid(name.slice(0, -5))) continue;
-      const { id, provider, createdAt, messages } = await get(name.slice(0, -5));
-      const title = messages.find(message => message.role === 'user')?.text;
-      rows.push({ id, provider, createdAt, count: messages.length, title: title?.slice(0, 100) });
+      const id = name.slice(0, -5);
+      present.add(id);
+      try {
+        const info = await lstat(path.join(root, name), { bigint: true });
+        const stamp = [info.ino, info.size, info.ctimeNs].join(':');
+        let entry = summaries.get(id);
+        if (entry?.stamp !== stamp) {
+          const { provider, createdAt, messages } = await get(id);
+          const title = messages.find(message => message.role === 'user')?.text;
+          entry = { stamp, row: { id, provider, createdAt, count: messages.length, title: title?.slice(0, 100) } };
+          summaries.set(id, entry);
+        }
+        rows.push(entry.row);
+      } catch {
+        summaries.delete(id);
+        unreadable++;
+      }
     }
-    return rows.sort((a,b) => b.createdAt.localeCompare(a.createdAt));
+    for (const id of summaries.keys()) if (!present.has(id)) summaries.delete(id);
+    return { chats: rows.sort((a,b) => b.createdAt.localeCompare(a.createdAt)), unreadable };
   }
 
-  function recorder(session, chat, onError) {
+  function recorder(session, chat) {
     const { chatId: id, provider } = session;
     const messages = chat ? [...chat.messages] : [];
     const createdAt = chat?.createdAt ?? new Date().toISOString();
     let writes = Promise.resolve();
     let size = messages.reduce((bytes, item) => bytes + Buffer.byteLength(item.text), 0);
-    let changed = false;
-    let stopped = false;
+    let revision = 0;
+    let committed = 0;
+    let limitError;
     return (event, turnId) => {
-      if (stopped) return;
       const modelChanged = event.type === 'models' && session.ready && session.savedModel &&
         !session.context && !turnId && messages.length > 0;
       if (modelChanged || event.type === 'turn_completed' || event.type === 'terminal') {
-        if (!changed && !modelChanged) return;
-        changed = false;
+        if (limitError) return writes.then(() => ({ error: limitError }));
+        if (modelChanged) revision++;
+        if (committed === revision) return;
+        const target = revision;
         const content = JSON.stringify({id, provider, createdAt, messages, nativeId: session.nativeId, model: session.savedModel});
         writes = writes.then(async () => {
-          await directory(root);
-          await atomicWrite(path.join(root, id + '.json'), content);
-        }).catch(() => onError('Could not save chat. Check the desktop data folder.'));
+          if (committed === target) return;
+          try {
+            await directory(root);
+            await atomicWrite(path.join(root, id + '.json'), content);
+            committed = target;
+            return { saved: true };
+          } catch {
+            return { error: 'Could not save chat. Check the desktop data folder.' };
+          }
+        });
         return writes;
       }
-      if (!turnId || !['user_message','assistant_delta','assistant_message'].includes(event.type)
+      if (limitError || !turnId || !['user_message','assistant_delta','assistant_message'].includes(event.type)
           || typeof event.text !== 'string') return;
       const role = event.type === 'user_message' ? 'user' : 'assistant';
       const key = role === 'user' ? event.id : turnId + ':' + (event.itemId || 'assistant');
@@ -134,13 +163,12 @@ export function createChatStore(home) {
       const append = previous && event.type === 'assistant_delta';
       size += Buffer.byteLength(event.text) - (previous && !append ? Buffer.byteLength(previous.text) : 0);
       if (size > MAX_BYTES || (!previous && messages.length >= 512)) {
-        stopped = true;
-        onError('Chat save limit reached. Earlier saved turns are still available.');
-        return;
+        limitError = 'Chat save limit reached. Earlier saved turns are still available.';
+        return writes.then(() => ({ error: limitError }));
       }
       if (previous) previous.text = append ? previous.text + event.text : event.text;
       else messages.push({ id: key, turnId, role, text: event.text });
-      changed = true;
+      revision++;
     };
   }
   return { get, list, recorder };

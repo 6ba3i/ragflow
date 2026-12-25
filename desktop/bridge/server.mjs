@@ -218,7 +218,7 @@ async function readBody(req) {
 function publish(session, type, data = {}) {
   const managedTurn = session.turn;
   if (session.finished && type !== 'terminal') return;
-  if (session.stopping && !['terminal', 'error'].includes(type)) return;
+  if (session.stopping && !['terminal', 'error', 'history_changed'].includes(type)) return;
   if (type === 'models') {
     const choices = data.choices.filter(item => typeof item.value === 'string' && item.value.length && typeof item.label === 'string');
     data = session.models = {choices,currentModel: typeof data.currentModel === 'string' ? data.currentModel : ''};
@@ -301,11 +301,14 @@ function publish(session, type, data = {}) {
     }
     session.context = undefined;
   }
+  if (type === 'terminal') return;
   const saving = session.record?.(event, managedTurn);
   if (saving) {
-    session.saving = saving;
-    saving.then(() => {
-      if (!session.finished && !session.stopping) publish(session, 'history_changed');
+    session.saving = saving.then(result => {
+      if (!result) return;
+      session.saveError = result.error;
+      if (result.saved) publish(session, 'history_changed');
+      else if (!session.stopping) publish(session, 'error', { error: result.error });
     });
   }
 }
@@ -327,10 +330,12 @@ function terminateProcess(session, signal) {
   }
 }
 
-function finishSession(session, reason, code = null, signal = null) {
-  if (session.finished) return;
+async function finishSession(session, reason, code = null, signal = null) {
+  if (session.finished || session.finalizing) return;
+  session.finalizing = true;
+  session.stopping = true;
+  session.ready = false;
   if (session.cancelTimer) clearTimeout(session.cancelTimer);
-  session.finished = true;
   clearTimeout(session.startTimer);
   clearTimeout(session.orphanTimer);
   session.adapter.close();
@@ -340,15 +345,24 @@ function finishSession(session, reason, code = null, signal = null) {
     .catch(error => {
       if (!['ENOTEMPTY', 'ENOENT'].includes(error.code)) process.stderr.write('Could not clean run directory\n');
     });
+  await session.saving;
+  // Retry a dirty revision once on close. Do not replace a failed continuation.
+  if (!session.context) {
+    const result = await session.record?.({ type: 'terminal' }, session.turn);
+    if (result) {
+      session.saveError = result.error;
+      if (result.saved) publish(session, 'history_changed');
+    }
+  }
+  session.finished = true;
   setTimeout(() => sessions.delete(session.id), 60_000).unref();
   session.state = reason === 'completed' ? 'completed' : 'failed';
-  publish(session, 'terminal', { reason, code, signal });
+  publish(session, 'terminal', { reason, code, signal, error: session.saveError });
   for (const stream of session.streams) stream.end();
   session.streams.clear();
-  Promise.all([cleanup, session.saving]).then(() => {
-    if (session.chatId) openChats.delete(session.chatId);
-    session.resolveClosed();
-  });
+  await cleanup;
+  if (session.chatId) openChats.delete(session.chatId);
+  session.resolveClosed();
 }
 
 function failSession(session, reason) {
@@ -493,7 +507,7 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
     session.resumeId = chat?.nativeId;
     if (provider === 'claude' && typeof chat?.model === 'string') session.savedModel = chat.model;
     if (chat) session.context = savedContext(chat.messages);
-    session.record = chats.recorder(session, chat, error => publish(session, 'error', { error }));
+    session.record = chats.recorder(session, chat);
   }
   if (scoped) {
     session.dispatch = createScopedMcp({memoryIds,datasetIds}, {
@@ -582,7 +596,7 @@ function stopSession(session) {
   clearTimeout(session.orphanTimer);
   terminateProcess(session, 'SIGTERM');
   setTimeout(() => {
-    if (session.finished) return;
+    if (session.finished || session.finalizing) return;
     terminateProcess(session, 'SIGKILL');
     session.child.stdout.destroy();
     session.child.stderr.destroy();
@@ -643,7 +657,7 @@ async function handle(req, res) {
   if (parts[1] === 'chats') {
     if (!device.local) return rejectBoundary(res);
     try {
-      if (req.method === 'GET' && parts.length === 2) return json(res, 200, { chats: await chats.list() });
+      if (req.method === 'GET' && parts.length === 2) return json(res, 200, await chats.list());
       if (req.method === 'GET' && parts.length === 3) {
         const { id, provider, createdAt, messages } = await chats.get(parts[2]);
         return json(res, 200, { id, provider, createdAt, messages });
@@ -849,8 +863,9 @@ async function handle(req, res) {
   }
   if (req.method === 'DELETE' && parts.length === 3) {
     stopSession(session);
-    sessions.delete(session.id);
     await session.closed;
+    sessions.delete(session.id);
+    if (session.saveError) return json(res, 500, { error: session.saveError, closed: true });
     return noContent(res);
   }
   return json(res, 404, { error: 'route not found' });
@@ -864,9 +879,10 @@ export async function shutdown() {
   if (stopping) return;
   stopping = true;
   const closed = new Promise((resolve) => server.close(resolve));
-  for (const session of sessions.values()) stopSession(session);
+  const active = [...sessions.values()];
+  for (const session of active) stopSession(session);
   server.closeAllConnections();
-  await closed;
+  await Promise.all([closed, ...active.map(session => session.closed)]);
 }
 
 process.once('SIGINT', shutdown);
