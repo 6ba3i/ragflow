@@ -205,6 +205,12 @@ function requireBoundary(req, res) {
   return true;
 }
 
+function attachment(session) {
+  if (!session.owner.local) return {};
+  session.attachKey = randomBytes(32).toString('base64url');
+  return { attachKey: session.attachKey };
+}
+
 function safeSession(sessionId, device, res) {
   const session = sessions.get(sessionId);
   if (!session || session.owner !== device) {
@@ -606,6 +612,7 @@ async function createSession({provider, memoryIds = [], datasetIds = [], saveCha
     if (provider === 'claude' && typeof chat?.model === 'string') session.savedModel = chat.model;
     if (chat) session.context = savedContext(chat.messages);
     session.record = chats.recorder(session, chat);
+    session.priorMessages = chat?.messages ?? [];
   }
   if (scoped) {
     session.contextController = new AbortController();
@@ -797,7 +804,8 @@ async function handle(req, res) {
           if (fork && !savedContext(chat.messages)) return json(res, 409, { error: 'No completed messages to share.' });
           const source = fork ? { messages: chat.messages } : chat;
           const session = await createSession({provider: chat.provider, saveChat: true}, device, source);
-          return json(res, 201, { sessionId: session.id, chatId: session.chatId, provider: chat.provider, messages: chat.messages });
+          return json(res, 201, { sessionId: session.id, chatId: session.chatId, provider: chat.provider,
+            messages: chat.messages, ...attachment(session) });
         } finally {
           if (openChats.get(id) === null) openChats.delete(id);
         }
@@ -866,11 +874,31 @@ async function handle(req, res) {
       }))),
     });
   }
+  if (req.method === 'POST' && url.pathname === '/v1/reattach') {
+    if (!device.local) return rejectBoundary(res);
+    const body = await readBody(req, 1024);
+    const session = sessions.get(body.sessionId);
+    if (!session?.owner.local || !session.attachKey || typeof body.attachKey !== 'string' ||
+        !secureEquals(session.attachKey, body.attachKey) || session.owner.origin !== device.origin ||
+        session.owner.address !== device.address || session.owner.expires <= Date.now() ||
+        session.stopping || session.finished || session.streams.size || !currentDevice(req)) {
+      return json(res, 409, { error: 'Live chat unavailable. Reopen saved chats from history.' });
+    }
+    if (session.sequence !== session.events.size) {
+      return json(res, 409, { error: 'Live events expired. Reopen from history after the detached chat closes.' });
+    }
+    session.owner = device;
+    expireDetached(session);
+    return json(res, 200, {
+      sessionId: session.id, chatId: session.chatId ?? session.id, provider: session.provider,
+      messages: session.priorMessages ?? [], ...attachment(session),
+    });
+  }
   if (req.method === 'POST' && url.pathname === '/v1/sessions') {
     try {
       const body = await readBody(req);
       const session = await createSession(body, device);
-      return json(res, 201, { sessionId: session.id, generation: session.generation });
+      return json(res, 201, { sessionId: session.id, generation: session.generation, ...attachment(session) });
     } catch (error) {
       return json(res, 400, { error: error.message });
     }
@@ -918,6 +946,7 @@ async function handle(req, res) {
   }
   if (req.method === 'POST' && parts[3] === 'model') {
     const { model, refresh } = await readBody(req);
+    if (session.owner !== currentDevice(req)) return rejectBoundary(res);
     if (!session.ready || session.finished || session.stopping || session.turn || session.selecting) {
       return json(res,409,{error:'Wait until the session is idle'});
     }
@@ -947,6 +976,7 @@ async function handle(req, res) {
   if (req.method === 'POST' && parts[3] === 'input') {
     try {
       const body = await readBody(req);
+      if (session.owner !== currentDevice(req)) return rejectBoundary(res);
       const id = body.submissionId;
       if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) throw new Error('Message ID required. Update the desktop UI.');
       if (typeof body.message !== 'string' || !body.message.trim()) throw new Error('Message required');
@@ -980,7 +1010,7 @@ async function handle(req, res) {
           if (session.saveError) throw new Error('Message was not sent. ' + session.saveError);
         }
         if (session.stopping || session.failing || session.turn !== turn || session.cancelTimer ||
-            !currentDevice(req)) throw new Error('Dispatch cancelled before the message was sent.');
+            session.owner !== currentDevice(req)) throw new Error('Dispatch cancelled before the message was sent.');
         submission.state = 'dispatched';
         await session.adapter.input(input);
       } catch (error) {
@@ -999,6 +1029,7 @@ async function handle(req, res) {
   if (req.method === 'POST' && ['approval', 'user-input'].includes(parts[3])) {
     try {
       const body = await readBody(req);
+      if (session.owner !== currentDevice(req)) return rejectBoundary(res);
       respondToRequest(session, parts[3] === 'approval' ? 'approval' : 'user_input', body);
       return noContent(res);
     } catch (error) {

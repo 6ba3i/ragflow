@@ -94,6 +94,31 @@ type View = 'home' | 'harnesses' | 'memory' | 'mcp' | 'models';
 const bridgeUrl =
   import.meta.env.VITE_BRIDGE_URL ||
   `http://${window.location.hostname}:${import.meta.env.VITE_BRIDGE_PORT || 43174}`;
+const attachmentKey = 'ragflow.live.' + bridgeUrl;
+
+function rememberAttachment(sessionId?: string, attachKey?: string) {
+  try {
+    if (sessionId && attachKey)
+      sessionStorage.setItem(
+        attachmentKey,
+        JSON.stringify({ sessionId, attachKey }),
+      );
+    else sessionStorage.removeItem(attachmentKey);
+  } catch {
+    // Storage can be disabled. In-page streaming and saved history still work.
+  }
+}
+
+function transcriptRows(chat: Chat): BridgeEvent[] {
+  return chat.messages.map(({ id, role, text, status, decisions }) => ({
+    id,
+    decisions,
+    text,
+    status,
+    type: role === 'user' ? 'user_message' : 'assistant_message',
+  }));
+}
+
 const knownProviders: Provider[] = [
   { provider: 'codex', configured: false, available: false },
   { provider: 'codebuddy', configured: false, available: false },
@@ -516,9 +541,42 @@ export default function HarnessDemo() {
           signal,
         });
         if (controller.signal.aborted) return;
+        if (local && !lastCapability.current) {
+          let attachment: string | null = null;
+          try {
+            attachment = sessionStorage.getItem(attachmentKey);
+          } catch {
+            /* Storage disabled. */
+          }
+          if (attachment) {
+            try {
+              const chat = await request<
+                Chat & { sessionId: string; chatId: string }
+              >('/v1/reattach', {
+                method: 'POST',
+                body: attachment,
+                signal,
+                headers: { Authorization: 'Bearer ' + capability },
+              });
+              if (controller.signal.aborted) return;
+              rememberAttachment(chat.sessionId, chat.attachKey);
+              setEvents(transcriptRows(chat));
+              setChatId(chat.chatId);
+              setSelectedProvider(chat.provider);
+              setSession({ id: chat.sessionId, capability });
+            } catch (cause) {
+              if (controller.signal.aborted) return;
+              if (cause instanceof Error && 'status' in cause)
+                rememberAttachment();
+              setError(
+                'Could not restore the live connection. Check saved history before sending again.',
+              );
+            }
+          }
+        }
         if (lastCapability.current && lastCapability.current !== capability) {
           setSession(undefined);
-          setChatId('');
+          rememberAttachment();
           setTurnActive(false);
           setStreamError('');
           cursor.current = 0;
@@ -571,6 +629,7 @@ export default function HarnessDemo() {
     const controller = new AbortController();
     const { signal } = controller;
     let retry: ReturnType<typeof setTimeout>;
+    let failures = 0;
     async function listen() {
       try {
         await consumeEvents(sessionId, capability, signal);
@@ -581,13 +640,17 @@ export default function HarnessDemo() {
           ['SessionClosed', 'ReplayExpired'].includes(cause.name)
         ) {
           setStreamError(cause.message);
-          if (cause.name === 'SessionClosed') setSession(undefined);
+          if (cause.name === 'SessionClosed') {
+            rememberAttachment();
+            setSession(undefined);
+          }
           setEvents((current) => retireRequests(current, 'disconnected'));
           setTurnActive(false);
           return;
         }
         setStreamError('Connection lost. Restoring the conversation…');
-        retry = setTimeout(listen, 1500);
+        const delay = Math.min(8000, 1000 * 2 ** Math.min(3, failures++));
+        retry = setTimeout(listen, delay + Math.random() * 300);
       }
     }
     void listen();
@@ -640,6 +703,7 @@ export default function HarnessDemo() {
         }
       }
     }
+    rememberAttachment();
     setSession(undefined);
     setEvents((current) => retireRequests(current, 'stopped'));
     setTurnActive(false);
@@ -678,16 +742,17 @@ export default function HarnessDemo() {
       followLatest.current = true;
       try {
         if (typeof target === 'string') {
-          const { sessionId } = await bridgeRequest<{ sessionId: string }>(
-            '/v1/sessions',
-            {
-              method: 'POST',
-              body: JSON.stringify({
-                provider: target,
-                ...(bridge.local && { memoryIds, datasetIds, saveChat }),
-              }),
-            },
-          );
+          const { sessionId, attachKey } = await bridgeRequest<{
+            sessionId: string;
+            attachKey?: string;
+          }>('/v1/sessions', {
+            method: 'POST',
+            body: JSON.stringify({
+              provider: target,
+              ...(bridge.local && { memoryIds, datasetIds, saveChat }),
+            }),
+          });
+          rememberAttachment(sessionId, attachKey);
           setEvents([]);
           setSelectedProvider(target);
           setChatId(sessionId);
@@ -711,15 +776,8 @@ export default function HarnessDemo() {
               cause instanceof Error ? cause.message : 'Could not resume chat.',
             );
           }
-          setEvents(
-            chat.messages.map(({ id, role, text, status, decisions }) => ({
-              id,
-              decisions,
-              text,
-              status,
-              type: role === 'user' ? 'user_message' : 'assistant_message',
-            })),
-          );
+          rememberAttachment(chat.sessionId, chat.attachKey);
+          setEvents(transcriptRows(chat));
           setSelectedProvider(chat.provider);
           setChatId(chat.chatId ?? target.id);
           if (chat.sessionId) setSession({ id: chat.sessionId, capability });
@@ -884,6 +942,7 @@ export default function HarnessDemo() {
           setEvents((current) => appendEvent(current, event));
           if (event.type === 'terminal') {
             if (event.error) setUnsaved(eventText(event));
+            rememberAttachment();
             setSession(undefined);
             return;
           }
