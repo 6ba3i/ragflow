@@ -11,6 +11,73 @@ function textPrompt(value, provider) {
   throw new Error(`${provider} input must contain text`);
 }
 
+function reviewTool(tool) {
+  const evidence = {};
+  for (const key of ['title', 'kind', 'status', 'content', 'locations', 'rawInput']) {
+    if (Object.hasOwn(tool, key)) evidence[key] = tool[key];
+  }
+  if (Buffer.byteLength(JSON.stringify(evidence)) > 64 * 1024) return { reviewIncomplete: true };
+  const input = tool.rawInput;
+  const validInput = input && typeof input === 'object' && !Array.isArray(input);
+  const title = typeof tool.title === 'string' ? tool.title : undefined;
+  const name = title?.toLowerCase();
+  const path = validInput && (input.file_path ?? input.path);
+  const filePath = typeof path === 'string' && path.trim() ? path : undefined;
+  const details = { tool: title, kind: typeof tool.kind === 'string' ? tool.kind : undefined, reviewIncomplete: true };
+  if (Array.isArray(tool.locations) && tool.locations.length <= 32 &&
+      tool.locations.every(item => typeof item?.path === 'string' && item.path.trim())) {
+    details.locations = tool.locations.map(({ path, line }) => ({
+      path, ...(Number.isInteger(line) && line > 0 && { line }),
+    }));
+  }
+  if (Array.isArray(tool.content) && tool.content.length > 0 && tool.content.length <= 32 &&
+      tool.content.every(item => item?.type === 'diff' && typeof item.path === 'string' && item.path.trim() &&
+        (typeof item.oldText === 'string' || item.oldText === null) && typeof item.newText === 'string')) {
+    details.content = tool.content.map(({ path, oldText, newText }) => ({ type: 'diff', path, oldText, newText }));
+    details.reviewIncomplete = !['edit', 'delete', 'move'].includes(tool.kind);
+  }
+  if (!validInput) return details;
+  if ((input.path && input.file_path && input.path !== input.file_path) ||
+      (input.cwd && input.workdir && input.cwd !== input.workdir)) return { reviewIncomplete: true };
+  const keysAllowed = keys => Object.keys(input).every(key => keys.includes(key));
+  if (['bash', 'execute', 'shell'].includes(name) || tool.kind === 'execute') {
+    details.kind = 'execute';
+    if (typeof input.command === 'string' && input.command.trim()) details.command = input.command;
+    const cwd = input.cwd ?? input.workdir;
+    if (typeof cwd === 'string') details.cwd = cwd;
+    if (input.run_in_background === true) details.reason = 'Run in the background';
+    details.reviewIncomplete = !details.command || !keysAllowed([
+      'command', 'cwd', 'workdir', 'description', 'timeout', 'timeoutMs', 'run_in_background',
+    ]);
+  } else if (['write', 'writefile'].includes(name) && filePath && typeof input.content === 'string') {
+    details.kind = 'edit';
+    details.reason = 'Replace the complete file contents';
+    details.content = [{ type: 'diff', kind: 'update', path: filePath, oldText: null, newText: input.content }];
+    details.reviewIncomplete = !keysAllowed(['file_path', 'path', 'content']);
+  } else if (['edit', 'editfile'].includes(name) && filePath &&
+      typeof input.old_string === 'string' && input.old_string.length && typeof input.new_string === 'string') {
+    details.kind = 'edit';
+    details.reason = input.replace_all === true ? 'Replace every matching occurrence' : 'Replace one matching occurrence';
+    details.content = [{ type: 'diff', path: filePath, oldText: input.old_string, newText: input.new_string }];
+    details.reviewIncomplete = !keysAllowed(['file_path', 'path', 'old_string', 'new_string', 'replace_all']) ||
+      (input.replace_all !== undefined && typeof input.replace_all !== 'boolean');
+  } else if (name === 'str_replace_editor' && filePath) {
+    details.kind = 'edit';
+    if (input.command === 'create' && typeof input.file_text === 'string') {
+      details.reason = 'Create a file with these complete contents';
+      details.content = [{ type: 'diff', path: filePath, oldText: null, newText: input.file_text }];
+    } else if (input.command === 'str_replace' && typeof input.old_str === 'string' && input.old_str.length &&
+        (input.new_str === undefined || typeof input.new_str === 'string')) {
+      details.reason = 'Replace one matching occurrence';
+      details.content = [{ type: 'diff', path: filePath, oldText: input.old_str, newText: input.new_str ?? '' }];
+    }
+    details.reviewIncomplete = !details.content ||
+      !keysAllowed(['command', 'path', 'file_text', 'old_str', 'new_str', 'insert_line', 'view_range']) ||
+      (input.insert_line != null || input.view_range != null);
+  }
+  return details;
+}
+
 export function createAcpAdapter(session, sendLine, publish, provider = session.provider, failSession) {
   let nextId = 1;
   let initialized = false;
@@ -18,6 +85,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
   let active = null;
   let messageId;
   const requests = new Map();
+  const tools = new Map();
   let modelOption;
   function updateModels({ configOptions, models }) {
     const option = configOptions?.find(item => item.type === 'select' && (item.category === 'model' || item.id === 'model'));
@@ -38,37 +106,82 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
     sendLine(session, { jsonrpc: '2.0', id, result });
   }
 
+  function forgetTool(itemId) {
+    tools.delete(itemId);
+    for (const [requestId, pending] of session.pendingApprovals) {
+      if (pending.itemId !== itemId) continue;
+      clearTimeout(pending.timer);
+      session.pendingApprovals.delete(requestId);
+      pending.deny();
+      publish(session, 'request_resolved', { requestId, status: 'expired' });
+    }
+  }
+
+  function rememberTool(update) {
+    const itemId = update.toolCallId;
+    if (typeof itemId !== 'string' || !itemId || itemId.length > 1024) return;
+    const previous = tools.get(itemId);
+    const fields = {};
+    for (const key of ['title', 'kind', 'status', 'content', 'locations', 'rawInput']) {
+      if (Object.hasOwn(update, key)) fields[key] = update[key];
+    }
+    const merged = { ...previous?.tool, ...fields };
+    if (['completed', 'failed'].includes(merged.status)) {
+      forgetTool(itemId);
+      return;
+    }
+    if (previous && JSON.stringify(merged) === JSON.stringify(previous.tool)) return;
+    forgetTool(itemId);
+    if (tools.size >= 32) return;
+    const bounded = Buffer.byteLength(JSON.stringify(merged)) <= 64 * 1024;
+    tools.set(itemId, { turnId: active, tool: bounded ? merged : {}, bounded, receivedAt: Date.now() });
+  }
+
   function permissionRequest(id, params) {
+    if (!session.ready || params.sessionId !== sessionId) {
+      response(id, { outcome: { outcome: 'cancelled' } });
+      return;
+    }
     const requestId = randomUUID();
-    const tool = params.toolCall ?? {};
-    const evidence = { locations:tool.locations, content:tool.content };
-    const bounded = Buffer.byteLength(JSON.stringify(evidence)) <= 64 * 1024;
-    const fileChange = ['edit', 'delete', 'move'].includes(tool.kind);
-    const reviewIncomplete = fileChange && (!bounded || !Array.isArray(tool.content) || !tool.content.length ||
-      !tool.content.every(item => item.type === 'diff' &&
-        typeof item.path === 'string' && item.path &&
-        (typeof item.oldText === 'string' || typeof item.newText === 'string')));
-    const options = (params.options || []).filter(({ kind, optionId }) =>
-      ['allow_once', 'reject_once'].includes(kind) && typeof optionId === 'string' &&
-      (!reviewIncomplete || kind !== 'allow_once'));
+    const itemId = params.toolCall?.toolCallId;
+    if (!tools.has(itemId) && params.toolCall) rememberTool(params.toolCall);
+    const proposal = tools.get(itemId);
+    const sameTurn = proposal && proposal.turnId === active && proposal.bounded &&
+      Date.now() - proposal.receivedAt < 10 * 60_000;
+    const tool = { ...(sameTurn && proposal.tool), ...params.toolCall };
+    const details = reviewTool(tool);
+    if (details.command && !details.cwd) details.cwd = session.root;
+    if (!sameTurn || ['completed', 'failed'].includes(tool.status)) details.reviewIncomplete = true;
+    const nativeOptions = Array.isArray(params.options) && params.options.length <= 32 ? params.options : [];
+    const optionIds = nativeOptions.map(item => item?.optionId);
+    if (new Set(optionIds).size !== optionIds.length) details.reviewIncomplete = true;
+    const options = nativeOptions
+      .filter(item => item && ['allow_once', 'reject_once'].includes(item.kind) &&
+        typeof item.optionId === 'string' && item.optionId.length > 0 && item.optionId.length <= 1024 &&
+        (!details.reviewIncomplete || item.kind !== 'allow_once'))
+      .map(({ kind, optionId, name }) => ({ kind, optionId, name: typeof name === 'string' ? name.slice(0, 200) : kind }));
     session.pendingApprovals.set(requestId, {
       generation: session.generation,
       kind: 'approval',
-      deny: () => response(id, { outcome: { outcome: 'cancelled' } }),
+      itemId,
+      deny() {
+        tools.delete(itemId);
+        response(id, { outcome: { outcome: 'cancelled' } });
+      },
       respond(decision) {
         const selected = options.find(({ optionId }) => decision?.optionId === optionId);
+        if (selected?.kind === 'allow_once' && (tools.get(itemId) !== proposal ||
+            Date.now() - proposal.receivedAt >= 10 * 60_000)) throw new Error('Tool proposal changed or expired');
         response(id, { outcome: selected
           ? { outcome: 'selected', optionId: selected.optionId }
           : { outcome: 'cancelled' } });
+        tools.delete(itemId);
       },
     });
     publish(session, 'approval_request', {
-      requestId,
+      requestId, itemId, turnId: active,
       nativeMethod: 'session/request_permission',
-      params: {
-        tool:tool.title, kind:tool.kind, options,
-        ...(bounded && evidence), reviewIncomplete,
-      },
+      params: { ...details, options },
     });
   }
 
@@ -127,7 +240,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       return true;
     }
     if (message.method === 'session/update') {
-      if (sessionId && message.params?.sessionId && message.params.sessionId !== sessionId) return true;
+      if (sessionId && message.params?.sessionId !== sessionId) return true;
       const update = message.params?.update || {};
       const kind = update.sessionUpdate;
       if (kind === 'config_option_update') {
@@ -143,9 +256,11 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
         }
       } else if (kind === 'tool_call') {
         messageId = undefined;
+        rememberTool(update);
         publish(session, 'tool_started', { itemId: update.toolCallId, turnId: active, tool: update.title || update.kind || 'tool', status: update.status || 'running' });
       } else if (kind === 'tool_call_update') {
         messageId = undefined;
+        rememberTool(update);
         publish(session, 'tool_update', { itemId: update.toolCallId, turnId: active, status: update.status || 'running' });
       } else if (kind === 'plan') {
         publish(session, 'progress', { title: update.title || 'plan update' });
@@ -169,6 +284,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
     },
     handle,
     close() {
+      tools.clear();
       for (const pending of requests.values()) pending.reject(new Error('Harness stopped'));
       requests.clear();
     },
@@ -187,6 +303,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       const prompt = textPrompt(value, provider);
       const turnId = String(nextId);
       active = turnId;
+      tools.clear();
       messageId = undefined;
       publish(session, 'turn_started', { turnId });
       try {
@@ -196,12 +313,14 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
         publish(session, 'turn_completed', { turnId, status: 'failed' });
         throw error;
       } finally {
+        tools.clear();
         active = null;
         messageId = undefined;
       }
     },
     cancel() {
       if (!initialized || !sessionId || !active) return false;
+      tools.clear();
       sendLine(session, { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
       return true;
     },
