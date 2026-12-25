@@ -175,6 +175,7 @@ fn kill_sidecar(child: &mut Child) {
         // The supervisor and its descendants share a private process group.
         let _ = Command::new("kill")
             .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stderr(Stdio::null())
             .status();
     }
     let _ = child.kill();
