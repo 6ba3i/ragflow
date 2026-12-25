@@ -1,6 +1,7 @@
 import { inspectorServer } from '@react-dev-inspector/vite-plugin';
 import react from '@vitejs/plugin-react';
 import { execFileSync } from 'node:child_process';
+import type { IncomingMessage } from 'node:http';
 import path from 'path';
 import { defineConfig, loadEnv } from 'vite';
 import { createHtmlPlugin } from 'vite-plugin-html';
@@ -106,27 +107,36 @@ export default defineConfig(async ({ mode, command }) => {
     process.env.VITE_ADMIN_PROXY_TARGET ||
     env.VITE_ADMIN_PROXY_TARGET ||
     'http://127.0.0.1:9381/';
+  const devPort = mode === 'desktop' && process.env.RAGFLOW_DEV_UI_PORT;
+  // The desktop API trusts its loopback proxy. Check the browser before forwarding HTTP or WebSocket requests.
+  function localDesktopOnly({
+    headers,
+    socket,
+  }: IncomingMessage): false | undefined {
+    const site = headers['sec-fetch-site'];
+    if (
+      socket.remoteAddress !== '127.0.0.1' ||
+      (headers.host !== `127.0.0.1:${devPort}` &&
+        headers.host !== `localhost:${devPort}`) ||
+      (headers.origin && headers.origin !== `http://${headers.host}`) ||
+      (site && site !== 'same-origin' && site !== 'none')
+    )
+      return false;
+  }
+  const proxyOptions = {
+    changeOrigin: true,
+    ws: true,
+    bypass: devPort ? localDesktopOnly : undefined,
+  };
   const proxy = {
-    '/api/v1/admin': {
-      target: adminProxyTarget,
-      changeOrigin: true,
-      ws: true,
-    },
-    '/api': {
-      target: apiProxyTarget,
-      changeOrigin: true,
-      ws: true,
-    },
-    '/v1': {
-      target: apiProxyTarget,
-      changeOrigin: true,
-      ws: true,
-    },
+    '/api/v1/admin': { ...proxyOptions, target: adminProxyTarget },
+    '/api': { ...proxyOptions, target: apiProxyTarget },
+    '/v1': { ...proxyOptions, target: apiProxyTarget },
   };
 
   return {
     plugins: [
-      inspectorBabelPlugin(),
+      !devPort && inspectorBabelPlugin(),
       react(),
       viteStaticCopy({
         targets: [
@@ -155,7 +165,7 @@ export default defineConfig(async ({ mode, command }) => {
           },
         },
       }),
-      inspectorServer(),
+      !devPort && inspectorServer(),
     ],
     define: {
       __DESKTOP_TARGET__: JSON.stringify(desktopTarget),

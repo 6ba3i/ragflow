@@ -56,6 +56,10 @@ func (b *deviceRegistry) boundary(r *http.Request) bool {
 	hosts := os.Getenv("RAGFLOW_BRIDGE_ALLOWED_HOSTS")
 	origins := os.Getenv("RAGFLOW_BRIDGE_ALLOWED_ORIGINS")
 	port := strconv.Itoa(b.cfg.Port)
+	uiPort := os.Getenv("RAGFLOW_DEV_UI_PORT")
+	if uiPort == "" {
+		uiPort = "15173"
+	}
 	if b.cfg.Host == "0.0.0.0" {
 		name := local
 		if local == "127.0.0.1" && r.Host == "localhost:"+port {
@@ -65,7 +69,7 @@ func (b *deviceRegistry) boundary(r *http.Request) bool {
 			hosts = name + ":" + port
 		}
 		if origins == "" {
-			origins = "http://" + name + ":15173"
+			origins = "http://" + name + ":" + uiPort
 		}
 	}
 	if hosts == "" {
@@ -75,7 +79,7 @@ func (b *deviceRegistry) boundary(r *http.Request) bool {
 		}
 	}
 	if origins == "" {
-		origins = "http://127.0.0.1:15173,http://localhost:15173"
+		origins = "http://127.0.0.1:" + uiPort + ",http://localhost:" + uiPort
 	}
 	return listed(r.Host, hosts) && listed(r.Header.Get("Origin"), origins)
 }

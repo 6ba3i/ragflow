@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# Start an isolated loopback bridge and Vite together. Ctrl-C stops both.
+# Start the Go bridge and Vite together. Ctrl-C stops both.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 node_bin="${RAGFLOW_NODE:-$(command -v node)}"
+host="${RAGFLOW_DEV_HOST:-0.0.0.0}"
+if [[ "$host" != 0.0.0.0 && "$host" != 127.0.0.1 ]]; then
+  echo "RAGFLOW_DEV_HOST must be 0.0.0.0 or 127.0.0.1." >&2
+  exit 1
+fi
 ui_port="${RAGFLOW_DEV_UI_PORT:-15176}"
 bridge_port="${RAGFLOW_DEV_BRIDGE_PORT:-43176}"
 for port in "$ui_port" "$bridge_port"; do
@@ -18,6 +23,9 @@ if [ "$ui_port" = "$bridge_port" ]; then
   exit 1
 fi
 
+export RAGFLOW_BRIDGE_HOST="$host"
+export RAGFLOW_DEV_UI_PORT="$ui_port"
+
 # Check both ports before starting either process. The listeners still enforce ownership.
 "$node_bin" --input-type=module - "$ui_port" "$bridge_port" <<'NODE'
 import net from 'node:net';
@@ -25,7 +33,7 @@ for (const port of process.argv.slice(2)) {
   const server = net.createServer();
   await new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(Number(port), '127.0.0.1', resolve);
+    server.listen(Number(port), process.env.RAGFLOW_BRIDGE_HOST, resolve);
   }).catch((error) => {
     console.error(`Development port ${port} is unavailable (${error.code}). Choose another RAGFLOW_DEV_UI_PORT or RAGFLOW_DEV_BRIDGE_PORT.`);
     process.exit(1);
@@ -34,14 +42,11 @@ for (const port of process.argv.slice(2)) {
 }
 NODE
 
-export RAGFLOW_BRIDGE_HOST=127.0.0.1
 export RAGFLOW_BRIDGE_PORT="$bridge_port"
-export RAGFLOW_BRIDGE_ALLOWED_HOSTS="127.0.0.1:$bridge_port"
-export RAGFLOW_BRIDGE_ALLOWED_ORIGINS="http://127.0.0.1:$ui_port"
 export RAGFLOW_BRIDGE_HOME="${RAGFLOW_BRIDGE_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/ragflow-harness-dev-$ui_port}"
 export RAGFLOW_DESKTOP_API_PORT="${RAGFLOW_DESKTOP_API_PORT:-19380}"
 export VITE_API_PROXY_TARGET="http://127.0.0.1:$RAGFLOW_DESKTOP_API_PORT/"
-export VITE_BRIDGE_URL="http://127.0.0.1:$bridge_port"
+export VITE_BRIDGE_URL="" VITE_BRIDGE_PORT="$bridge_port"
 export VITE_CACHE_DIR="$repo_root/.cache/vite-harness-dev-$ui_port"
 export VITE_HARNESS_HOME=true
 VITE_HARNESS_REVISION="$(git describe --always --dirty --abbrev=12)"
@@ -75,8 +80,11 @@ go build -o "$bridge_bin" ./cmd/desktop-bridge
 "$bridge_bin" &
 bridge_pid=$!
 cd web
-"$node_bin" ./node_modules/vite/bin/vite.js --mode desktop --host 127.0.0.1 --port "$ui_port" --strictPort &
+"$node_bin" ./node_modules/vite/bin/vite.js --mode desktop --host "$host" --port "$ui_port" --strictPort &
 ui_pid=$!
 echo "Harness development workspace at http://127.0.0.1:$ui_port/harness-demo"
+if [ "$host" = 0.0.0.0 ]; then
+  echo "Trusted LAN only. Open http://<desktop-ip>:$ui_port/harness-demo and approve pairing on this desktop."
+fi
 echo "Workspace data at $RAGFLOW_BRIDGE_HOME"
 wait -n "$bridge_pid" "$ui_pid"
