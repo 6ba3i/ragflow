@@ -48,7 +48,6 @@ type Props = {
   refresh: number;
   selected: string[];
   onSelect: (ids: string[]) => void;
-  local: boolean;
 };
 
 export default function MemoryWorkspace({
@@ -58,7 +57,6 @@ export default function MemoryWorkspace({
   selected,
   refresh,
   onSelect,
-  local,
 }: Props) {
   const [pages, setPages] = useState<Page[]>([]);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
@@ -501,7 +499,7 @@ export default function MemoryWorkspace({
                 <Checkbox
                   checked={selected.includes(active)}
                   onCheckedChange={handleSelection}
-                  disabled={!current?.saved.exists || !local}
+                  disabled={!current?.saved.exists || !connected}
                 />{' '}
                 Share with next session
               </label>

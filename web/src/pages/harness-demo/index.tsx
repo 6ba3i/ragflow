@@ -316,6 +316,7 @@ export default function HarnessDemo() {
     Discovery & {
       capability: string;
       local: boolean;
+      workspaceAccess: boolean;
       checkedAt: string;
     }
   >();
@@ -400,7 +401,8 @@ export default function HarnessDemo() {
   const [history, setHistory] = useState<Entry[]>();
   const [historyError, setHistoryError] = useState('');
   const [unsaved, setUnsaved] = useState('');
-  const savedChat = bridge?.local && history?.find((row) => row.id === chatId);
+  const savedChat =
+    bridge?.workspaceAccess && history?.find((row) => row.id === chatId);
   const [historyVersion, setHistoryVersion] = useState(0);
   const [memoryRefresh, setMemoryRefresh] = useState(0);
   const [memoryVisited, setMemoryVisited] = useState(false);
@@ -428,7 +430,7 @@ export default function HarnessDemo() {
   );
 
   useEffect(() => {
-    if (view !== 'harnesses' || !bridge?.local) return;
+    if (view !== 'harnesses' || !bridge?.workspaceAccess) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function refreshDevices() {
@@ -461,7 +463,7 @@ export default function HarnessDemo() {
   }
 
   useEffect(() => {
-    if (!bridge?.local) return;
+    if (!bridge?.workspaceAccess) return;
     const ctrl = new AbortController();
     setHistoryError('');
     bridgeRequest<{ chats: Entry[]; unreadable?: number }>('/v1/chats', {
@@ -480,7 +482,7 @@ export default function HarnessDemo() {
     return () => ctrl.abort();
   }, [bridge, bridgeRequest, historyVersion]);
 
-  const savingOption = bridge?.local && (
+  const savingOption = bridge?.workspaceAccess && (
     <label className="flex items-center gap-2 text-sm">
       <Checkbox
         checked={saveChat}
@@ -504,10 +506,20 @@ export default function HarnessDemo() {
       setConnecting(true);
       setConnectionError('');
       try {
-        const { capability, local } = await request<{
+        const {
+          capability,
+          local,
+          workspaceAccess = local,
+        } = await request<{
           capability: string;
           local: boolean;
+          workspaceAccess?: boolean;
         }>('/v1/bootstrap', {
+          credentials: ['localhost', '127.0.0.1', '[::1]'].includes(
+            window.location.hostname,
+          )
+            ? 'omit'
+            : 'include',
           method: 'POST',
           headers: lastCapability.current
             ? { Authorization: 'Bearer ' + lastCapability.current }
@@ -519,7 +531,7 @@ export default function HarnessDemo() {
           signal,
         });
         if (controller.signal.aborted) return;
-        if (local && !lastCapability.current) {
+        if (workspaceAccess && !lastCapability.current) {
           let attachment: string | null = null;
           try {
             attachment = sessionStorage.getItem(attachmentKey);
@@ -562,6 +574,7 @@ export default function HarnessDemo() {
           ...discovery,
           capability,
           local,
+          workspaceAccess,
           checkedAt: dayjs().format('HH:mm:ss'),
         });
       } catch (cause) {
@@ -726,7 +739,11 @@ export default function HarnessDemo() {
             method: 'POST',
             body: JSON.stringify({
               provider: target,
-              ...(bridge.local && { memoryIds, datasetIds, saveChat }),
+              ...(bridge.workspaceAccess && {
+                memoryIds,
+                datasetIds,
+                saveChat,
+              }),
             }),
           });
           rememberAttachment(sessionId, attachKey);
@@ -1125,7 +1142,18 @@ export default function HarnessDemo() {
         />
       }
     >
-      {product && (
+      {product && !bridge?.workspaceAccess && (
+        <div className="space-y-3 p-6">
+          <p role="status">
+            {connecting
+              ? 'Connecting to Desktop…'
+              : connectionError ||
+                'Reconnect to a bridge with workspace access.'}
+          </p>
+          {!connecting && <Button onClick={reconnect}>Reconnect</Button>}
+        </div>
+      )}
+      {product && bridge?.workspaceAccess && (
         <ProductWorkspace>
           {view === 'context' ? (
             <ContextPicker
@@ -1172,7 +1200,7 @@ export default function HarnessDemo() {
                       + New
                     </button>
                   </div>
-                  {bridge?.local && !!history?.length && (
+                  {bridge?.workspaceAccess && !!history?.length && (
                     <div className="px-3 pb-2">
                       <Input
                         type="search"
@@ -1201,7 +1229,7 @@ export default function HarnessDemo() {
                         </span>
                       </div>
                     )}
-                    {bridge?.local ? (
+                    {bridge?.workspaceAccess ? (
                       <>
                         {historyError ? (
                           <button
@@ -1256,7 +1284,7 @@ export default function HarnessDemo() {
                             </div>
                           </div>
                         </div>
-                        {bridge?.local && (reviewId || savedChat) && (
+                        {bridge?.workspaceAccess && (reviewId || savedChat) && (
                           <Changes
                             key={reviewId || chatId}
                             sessionId={reviewId}
@@ -1280,7 +1308,7 @@ export default function HarnessDemo() {
                             End chat
                           </button>
                         )}
-                        {bridge?.local && (
+                        {bridge?.workspaceAccess && (
                           <button
                             className="btn ghost sm"
                             onClick={() => setView('context')}
@@ -1606,7 +1634,7 @@ export default function HarnessDemo() {
                           <span>Knowledge bases</span>
                           <b>{datasetIds.length}</b>
                         </div>
-                        {bridge?.local && (
+                        {bridge?.workspaceAccess && (
                           <button
                             className="btn ghost sm"
                             onClick={() => setView('context')}
@@ -1678,7 +1706,7 @@ export default function HarnessDemo() {
                         </button>
                       </div>
                     </div>
-                    {bridge?.local && (
+                    {bridge?.workspaceAccess && (
                       <div className="card">
                         <h3>Approval devices</h3>
                         <p className="view-sub">
@@ -1706,7 +1734,7 @@ export default function HarnessDemo() {
                               {device.address} · {device.id.slice(-8)} ·{' '}
                               {device.approvalOnly
                                 ? 'Approvals only'
-                                : 'Harness access'}{' '}
+                                : 'Workspace access'}{' '}
                               · expires {dayjs(device.expires).format('HH:mm')}
                             </span>
                             <button
@@ -1719,7 +1747,7 @@ export default function HarnessDemo() {
                         ))}
                       </div>
                     )}
-                    {bridge?.local && (
+                    {bridge?.workspaceAccess && (
                       <button
                         className="btn ghost"
                         onClick={() => setView('context')}
@@ -1884,7 +1912,7 @@ export default function HarnessDemo() {
                     </div>
                     <div className="card">
                       <div className="card-kicker">Current status</div>
-                      {bridge?.local && (
+                      {bridge?.workspaceAccess && (
                         <>
                           <div className="server-row">
                             <span>UI build</span>
@@ -1919,7 +1947,9 @@ export default function HarnessDemo() {
                       <div className="server-row">
                         <span>Memory</span>
                         <b>
-                          {bridge?.local ? 'Local Markdown' : 'Desktop only'}
+                          {bridge?.workspaceAccess
+                            ? 'Local Markdown'
+                            : 'Desktop only'}
                         </b>
                       </div>
                     </div>
@@ -1958,7 +1988,7 @@ export default function HarnessDemo() {
                 </div>
               ))}
               {savingOption}
-              {bridge?.local &&
+              {bridge?.workspaceAccess &&
                 (memoryIds.length > 0 || datasetIds.length > 0) && (
                   <p>
                     {memoryIds.length} Memory pages · {datasetIds.length}{' '}
@@ -1980,14 +2010,13 @@ export default function HarnessDemo() {
           </Dialog>
           {memoryVisited && (
             <div style={{ display: view === 'memory' ? 'contents' : 'none' }}>
-              {bridge && !bridge.local ? (
+              {bridge && !bridge.workspaceAccess ? (
                 <div className="info-note">
-                  Open Memory on the desktop using its loopback address.
+                  Reconnect to a bridge with workspace access.
                 </div>
               ) : (
                 <MemoMemory
-                  connected={!!bridge?.local}
-                  local={!!bridge?.local}
+                  connected={!!bridge?.workspaceAccess}
                   request={bridgeRequest}
                   refresh={memoryRefresh}
                   selected={memoryIds}

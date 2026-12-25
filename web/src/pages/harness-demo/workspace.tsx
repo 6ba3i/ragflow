@@ -112,7 +112,7 @@ export function DesktopSidebar({
   );
 }
 
-function LocalWorkspace({ children }: PropsWithChildren) {
+export function ProductWorkspace({ children }: PropsWithChildren) {
   const { data, isLoading, refetch } = useCapabilitiesQuery();
   if (isLoading)
     return (
@@ -139,16 +139,4 @@ function LocalWorkspace({ children }: PropsWithChildren) {
       {children}
     </Suspense>
   );
-}
-
-export function ProductWorkspace({ children }: PropsWithChildren) {
-  if (!['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)) {
-    return (
-      <p className="p-6">
-        Open this page on the desktop using localhost. Paired devices can use
-        Chat.
-      </p>
-    );
-  }
-  return <LocalWorkspace>{children}</LocalWorkspace>;
 }
