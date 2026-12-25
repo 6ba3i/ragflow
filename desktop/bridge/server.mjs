@@ -312,10 +312,10 @@ function publish(session, type, data = {}) {
     else stream.write(frame);
   }
   // A failed first turn must not replace the original thread with an empty one.
-  if (session.context && (type === 'terminal' || type === 'turn_completed')) {
-    if (type === 'terminal') return;
-    if (!['completed', 'end_turn', 'max_tokens', 'max_turn_requests'].includes(event.status)) {
-      failSession(session, 'Continuation did not finish. Reopen the saved chat to try again.');
+  if (session.context && type === 'turn_completed') {
+    if (!['completed', 'end_turn'].includes(event.status)) {
+      session.saveError = 'Continuation did not finish. The previous snapshot was preserved.';
+      failSession(session, session.saveError);
       return;
     }
     session.context = undefined;
@@ -327,7 +327,7 @@ function publish(session, type, data = {}) {
       if (!result) return;
       session.saveError = result.error;
       if (result.saved) publish(session, 'history_changed');
-      else if (!session.stopping) publish(session, 'error', { error: result.error });
+      else if (!session.stopping) publish(session, 'save_failed', { error: result.error });
     });
   }
 }
@@ -367,7 +367,9 @@ async function finishSession(session, reason, code = null, signal = null) {
     });
   await session.saving;
   // Retry a dirty revision once on close. Do not replace a failed continuation.
-  if (!session.context) {
+  if (session.context && session.turn) {
+    session.saveError = 'Continuation interrupted. The previous snapshot was preserved.';
+  } else if (!session.context) {
     const result = await session.record?.({ type: 'terminal' }, session.turn);
     if (result) {
       session.saveError = result.error;
@@ -720,6 +722,9 @@ async function handle(req, res) {
         else if (active?.wasAttached && !active.streams.size && !active.turn && active.ready && !active.selecting && !active.pendingApprovals.size) {
           stopSession(active);
           await active.closed;
+        }
+        if (active?.finished && active.saveError) {
+          return json(res, 409, { error: active.saveError + ' Showing the previous saved version.' });
         }
         if (openChats.has(id)) return json(res, 409, { error: 'Chat open in another window. End that chat and try again.' });
         // Reserve before reading the snapshot so concurrent opens cannot fork it.

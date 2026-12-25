@@ -485,7 +485,7 @@ export default function HarnessDemo() {
           setTurnActive(false);
           setStreamError('');
           cursor.current = 0;
-          setEvents([]);
+          setEvents((current) => retireRequests(current, 'disconnected'));
         }
         lastCapability.current = capability;
         setBridge({
@@ -565,7 +565,9 @@ export default function HarnessDemo() {
     return () => activeInput.current?.abort();
   }, [sessionId]);
 
-  const hasUnsavedText = Boolean(message || pendingText || unsaved);
+  const hasUnsavedText = Boolean(
+    message || pendingText || unsaved || turnActive,
+  );
   useEffect(() => {
     if (!hasUnsavedText) return;
     function warn(event: BeforeUnloadEvent) {
@@ -790,7 +792,12 @@ export default function HarnessDemo() {
 
             continue;
           }
+          if (event.type === 'save_failed') {
+            setUnsaved(eventText(event));
+            continue;
+          }
           if (event.type === 'history_changed') {
+            setUnsaved('');
             setHistoryVersion((n) => n + 1);
             continue;
           }
