@@ -16,6 +16,10 @@ type codexProposal struct {
 	changes any
 }
 
+type codexAgent struct {
+	parent, parentTool, turn, name string
+}
+
 type codex struct {
 	c                       Config
 	p                       *process
@@ -28,10 +32,11 @@ type codex struct {
 	completed               map[string]bool
 	proposals               map[string]*codexProposal
 	pending                 map[string]any
+	agents                  map[string]codexAgent
 }
 
 func startCodex(ctx context.Context, c Config) (Client, error) {
-	a := &codex{c: c, ctx: ctx, completed: map[string]bool{}, proposals: map[string]*codexProposal{}, pending: map[string]any{}}
+	a := &codex{c: c, ctx: ctx, completed: map[string]bool{}, proposals: map[string]*codexProposal{}, pending: map[string]any{}, agents: map[string]codexAgent{}}
 	started := make(chan struct{})
 	p, err := launch(ctx, c, c.Args, func(message map[string]any) { <-started; a.handle(message) }, nil)
 	if err != nil {
@@ -257,15 +262,29 @@ func (a *codex) handle(message map[string]any) {
 	}
 	a.mu.Lock()
 	active, thread := a.active, a.thread
+	threadID := text(params["threadId"])
+	agent, isAgent := a.agents[threadID]
 	a.mu.Unlock()
+	isAgent = isAgent && threadID != thread
 	turn := text(params["turnId"])
 	if turn == "" {
 		turn = active
+		if isAgent {
+			turn = agent.turn
+		}
 	}
 	switch method {
 	case "item/agentMessage/delta":
-		emit(a.c, "assistant_delta", Event{"text": text(params["delta"]), "turnId": turn, "itemId": params["itemId"]})
+		if isAgent {
+			emit(a.c, "agent_update", Event{"agentId": threadID, "parentAgentId": agent.parent,
+				"parentToolId": agent.parentTool, "turnId": turn, "status": "running", "activity": "Writing response"})
+		} else if threadID == "" || threadID == thread {
+			emit(a.c, "assistant_delta", Event{"text": text(params["delta"]), "turnId": turn, "itemId": params["itemId"]})
+		}
 	case "item/started", "item/completed":
+		if threadID != "" && threadID != thread && !isAgent {
+			return
+		}
 		item := object(params["item"])
 		kind, itemID := text(item["type"]), text(item["id"])
 		a.mu.Lock()
@@ -285,7 +304,9 @@ func (a *codex) handle(message map[string]any) {
 			a.proposals[itemID] = &codexProposal{turn: turn, changes: changes}
 		}
 		if method == "item/completed" {
-			delete(a.proposals, itemID)
+			if !isAgent {
+				delete(a.proposals, itemID)
+			}
 		}
 		a.mu.Unlock()
 		if kind == "collabAgentToolCall" {
@@ -296,7 +317,7 @@ func (a *codex) handle(message map[string]any) {
 			states := object(item["agentsStates"])
 			for _, value := range array(item["receiverThreadIds"]) {
 				id := text(value)
-				if id == "" {
+				if id == "" || len(id) > 1024 {
 					continue
 				}
 				state := object(states[id])
@@ -305,12 +326,20 @@ func (a *codex) handle(message map[string]any) {
 					childStatus = codexAgentStatus(text(state["status"]))
 				}
 				fields := Event{"agentId": id, "parentToolId": itemID, "status": childStatus, "turnId": turn}
+				if threadID != thread {
+					fields["parentAgentId"] = threadID
+				}
 				if role := text(item["tool"]); role != "" {
 					fields["name"] = role
 				}
 				if message := text(state["message"]); message != "" && len(message) <= 500 {
 					fields["activity"] = message
 				}
+				a.mu.Lock()
+				if len(a.agents) < 64 || a.agents[id].turn != "" {
+					a.agents[id] = codexAgent{parent: threadID, parentTool: itemID, turn: turn, name: text(fields["name"])}
+				}
+				a.mu.Unlock()
 				emit(a.c, "agent_update", fields)
 			}
 		}
@@ -325,15 +354,22 @@ func (a *codex) handle(message map[string]any) {
 				case "completed":
 					status = "completed"
 				}
-				fields := Event{"agentId": id, "status": status, "turnId": turn}
+				fields := Event{"agentId": id, "status": status, "turnId": turn, "parentAgentId": threadID, "parentToolId": itemID}
 				if name != "." && name != "" {
 					fields["name"] = name
 				}
+				a.mu.Lock()
+				if len(a.agents) < 64 || a.agents[id].turn != "" {
+					a.agents[id] = codexAgent{parent: threadID, parentTool: itemID, turn: turn, name: name}
+				}
+				a.mu.Unlock()
 				emit(a.c, "agent_update", fields)
 			}
 		}
 		if method == "item/completed" {
-			a.complete(item, turn)
+			if !isAgent {
+				a.complete(item, turn)
+			}
 		}
 		if contains([]any{"commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "collabAgentToolCall"}, kind) {
 			event, status := "tool_started", "running"
@@ -351,6 +387,9 @@ func (a *codex) handle(message map[string]any) {
 				tool = kind
 			}
 			fields := Event{"itemId": itemID, "turnId": turn, "tool": tool, "status": status}
+			if isAgent {
+				fields["agentId"], fields["parentAgentId"], fields["parentToolId"] = threadID, agent.parent, agent.parentTool
+			}
 			if kind == "commandExecution" {
 				if code, ok := item["exitCode"].(float64); ok && code == math.Trunc(code) && code >= math.MinInt32 && code <= math.MaxInt32 {
 					fields["exitCode"] = int64(code)
@@ -362,8 +401,20 @@ func (a *codex) handle(message map[string]any) {
 			emit(a.c, event, fields)
 		}
 	case "item/mcpToolCall/progress":
-		emit(a.c, "tool_update", Event{"itemId": params["itemId"], "turnId": params["turnId"], "status": "running"})
+		fields := Event{"itemId": params["itemId"], "turnId": turn, "status": "running"}
+		if isAgent {
+			fields["agentId"], fields["parentAgentId"], fields["parentToolId"] = threadID, agent.parent, agent.parentTool
+		}
+		emit(a.c, "tool_update", fields)
 	case "turn/started":
+		if isAgent {
+			emit(a.c, "agent_update", Event{"agentId": threadID, "parentAgentId": agent.parent, "parentToolId": agent.parentTool,
+				"turnId": turn, "status": "running", "activity": "Working"})
+			return
+		}
+		if threadID != "" && threadID != thread {
+			return
+		}
 		a.mu.Lock()
 		clear(a.completed)
 		a.active = text(object(params["turn"])["id"])
@@ -374,6 +425,15 @@ func (a *codex) handle(message map[string]any) {
 			_ = a.Cancel()
 		}
 	case "turn/completed":
+		if isAgent {
+			status := codexAgentTurnStatus(text(object(params["turn"])["status"]))
+			emit(a.c, "agent_update", Event{"agentId": threadID, "parentAgentId": agent.parent, "parentToolId": agent.parentTool,
+				"turnId": turn, "status": status, "activity": "Turn " + status})
+			return
+		}
+		if threadID != "" && threadID != thread {
+			return
+		}
 		value := object(params["turn"])
 		if text(value["id"]) != "" {
 			turn = text(value["id"])
@@ -395,6 +455,14 @@ func (a *codex) handle(message map[string]any) {
 		}
 		emit(a.c, "turn_completed", fields)
 	case "error":
+		if isAgent {
+			emit(a.c, "agent_update", Event{"agentId": threadID, "parentAgentId": agent.parent,
+				"parentToolId": agent.parentTool, "turnId": turn, "status": "failed", "activity": "Agent error"})
+			return
+		}
+		if threadID != "" && threadID != thread {
+			return
+		}
 		failure, recovery := codexError(params)
 		emit(a.c, "provider_error", Event{"error": failure, "recovery": recovery})
 	case "thread/started":
@@ -446,6 +514,19 @@ func codexAgentStatus(status string) string {
 		return "cancelled"
 	case "notFound":
 		return "unknown"
+	default:
+		return "running"
+	}
+}
+
+func codexAgentTurnStatus(status string) string {
+	switch status {
+	case "completed":
+		return "completed"
+	case "failed":
+		return "failed"
+	case "interrupted":
+		return "interrupted"
 	default:
 		return "running"
 	}

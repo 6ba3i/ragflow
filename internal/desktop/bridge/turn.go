@@ -147,13 +147,7 @@ func (s *session) receive(raw provider.Event) {
 }
 
 func (s *session) record(event object) {
-	turn := s.turn
-	if event["type"] == "agent_update" {
-		if eventTurn, ok := event["turnId"].(string); ok {
-			turn = eventTurn
-		}
-	}
-	if s.recorder == nil || !s.recorder.Record(event, turn) {
+	if s.recorder == nil || !s.recorder.Record(event, s.turn) {
 		return
 	}
 	// A failed text continuation keeps the previous native session recoverable.
@@ -161,7 +155,7 @@ func (s *session) record(event object) {
 		s.chat.NativeID, s.chat.Model = s.nativeID, s.savedModel
 	}
 	s.chat.Changes = s.activity.Report()
-	checkpoint := turn
+	checkpoint := s.turn
 	kind := event["type"]
 	if kind == "turn_completed" || kind == "terminal" {
 		checkpoint = ""
