@@ -26,15 +26,23 @@ type Message struct {
 	Decisions    []Decision `json:"decisions,omitempty"`
 }
 
+type AgentTool struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Status string `json:"status"`
+}
+
 type Agent struct {
-	ID          string `json:"id"`
-	ParentID    string `json:"parentId,omitempty"`
-	ParentTool  string `json:"parentToolId,omitempty"`
-	TurnID      string `json:"turnId,omitempty"`
-	Name        string `json:"name,omitempty"`
-	Description string `json:"description,omitempty"`
-	Status      string `json:"status"`
-	Activity    string `json:"activity,omitempty"`
+	Output      string      `json:"output,omitempty"`
+	Tools       []AgentTool `json:"tools,omitempty"`
+	ID          string      `json:"id"`
+	ParentID    string      `json:"parentId,omitempty"`
+	ParentTool  string      `json:"parentToolId,omitempty"`
+	TurnID      string      `json:"turnId,omitempty"`
+	Name        string      `json:"name,omitempty"`
+	Description string      `json:"description,omitempty"`
+	Status      string      `json:"status"`
+	Activity    string      `json:"activity,omitempty"`
 }
 
 type Chat struct {
@@ -109,7 +117,7 @@ func Get(home, id string) (*Chat, error) {
 	}
 	for _, agent := range chat.Agents {
 		if agent.ID == "" || len(agent.ID) > 1024 || len(agent.ParentID) > 1024 || len(agent.ParentTool) > 1024 ||
-			len(agent.TurnID) > 1024 || len(agent.Name) > 200 || len(agent.Description) > 2000 || len(agent.Activity) > 500 {
+			len(agent.TurnID) > 1024 || len(agent.Name) > 200 || len(agent.Description) > 2000 || len(agent.Activity) > 500 || len(agent.Output) > 4096 || len(agent.Tools) > 16 {
 			return nil, failure(409, "Invalid saved chat")
 		}
 	}
@@ -188,55 +196,6 @@ func (r *Recorder) Record(event map[string]any, turnID string) bool {
 	kind, _ := event["type"].(string)
 	status, _ := event["status"].(string)
 	itemID, _ := event["itemId"].(string)
-	if kind == "agent_update" {
-		id, _ := event["agentId"].(string)
-		if id == "" || len(id) > 1024 {
-			return false
-		}
-		agent := Agent{ID: id, TurnID: turnID}
-		agent.ParentID, _ = event["parentAgentId"].(string)
-		agent.ParentTool, _ = event["parentToolId"].(string)
-		agent.Name, _ = event["name"].(string)
-		agent.Description, _ = event["description"].(string)
-		agent.Status, _ = event["status"].(string)
-		agent.Activity, _ = event["activity"].(string)
-		if len(agent.ParentID) > 1024 || len(agent.ParentTool) > 1024 || len(agent.Name) > 200 ||
-			len(agent.Description) > 2000 || len(agent.Activity) > 500 {
-			return false
-		}
-		for i := range r.chat.Agents {
-			if r.chat.Agents[i].ID == id && r.chat.Agents[i].TurnID == turnID {
-				if agent.ParentID == "" {
-					agent.ParentID = r.chat.Agents[i].ParentID
-				}
-				if agent.ParentTool == "" {
-					agent.ParentTool = r.chat.Agents[i].ParentTool
-				}
-				if agent.Name == "" {
-					agent.Name = r.chat.Agents[i].Name
-				}
-				if agent.Description == "" {
-					agent.Description = r.chat.Agents[i].Description
-				}
-				if agent.Status == "" {
-					agent.Status = r.chat.Agents[i].Status
-				}
-				if agent.Activity == "" {
-					agent.Activity = r.chat.Agents[i].Activity
-				}
-				r.chat.Agents[i] = agent
-				return true
-			}
-		}
-		if len(r.chat.Agents) >= 64 {
-			return false
-		}
-		if agent.Status == "" {
-			agent.Status = "running"
-		}
-		r.chat.Agents = append(r.chat.Agents, agent)
-		return true
-	}
 	if kind == "request_resolved" && event["kind"] == "approval" && turnID != "" {
 		for i := len(r.chat.Messages) - 1; i >= 0; i-- {
 			message := &r.chat.Messages[i]
@@ -341,6 +300,11 @@ func (r *Recorder) Save(home, checkpointTurn string) error {
 	snapshot.Messages = append([]Message{}, r.chat.Messages...)
 	snapshot.Agents = append([]Agent{}, r.chat.Agents...)
 	if checkpointTurn != "" {
+		for i := range snapshot.Agents {
+			if snapshot.Agents[i].TurnID == checkpointTurn {
+				snapshot.Agents[i].Finish()
+			}
+		}
 		for i := range snapshot.Messages {
 			if snapshot.Messages[i].TurnID == checkpointTurn {
 				snapshot.Messages[i].Status = "interrupted"
@@ -370,4 +334,19 @@ func truncate(value string, limit int) string {
 		return string(runes[:limit])
 	}
 	return value
+}
+
+// Finish stops live indicators without guessing whether the child succeeded.
+func (a *Agent) Finish() {
+	if a.Status == "running" || a.Status == "pending" {
+		a.Status = "unconfirmed"
+	}
+	a.Activity = ""
+	a.Tools = append([]AgentTool(nil), a.Tools...)
+	for i, tool := range a.Tools {
+		switch tool.Status {
+		case "running", "pending", "in_progress", "inProgress":
+			a.Tools[i].Status = "unconfirmed"
+		}
+	}
 }

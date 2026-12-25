@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"ragflow/internal/desktop/bridge/provider"
+	"ragflow/internal/desktop/bridge/store"
 )
 
 type input struct {
@@ -56,6 +57,8 @@ func (s *session) submit(d *device, in input) (int, object) {
 	}
 	turn := opaque("turn")
 	s.turn, s.submissionID = turn, in.SubmissionID
+	s.agents = make(map[string]*store.Agent)
+	s.nativeTurn = turn
 	receipt := &submission{hash, "accepted"}
 	s.receipts[in.SubmissionID] = receipt
 	event := object{"type": "user_message", "text": in.Message, "turnId": turn, "submissionId": in.SubmissionID}
@@ -92,6 +95,13 @@ func (s *session) receive(raw provider.Event) {
 	}
 	event := maps.Clone(raw)
 	switch event["type"] {
+	case "turn_started":
+		s.nativeTurn, _ = event["turnId"].(string)
+	case "agent_update", "tool_started", "tool_update":
+		if event["type"] == "agent_update" || event["agentId"] != nil {
+			s.updateAgent(event)
+			return
+		}
 	case "protocol_event", "native_thread_started":
 		return
 	case "ready":
@@ -184,6 +194,11 @@ func (s *session) settleLocked(event object) {
 			s.activity.CompleteTurn(s.chat.Messages, s.turn)
 		}
 	}
+	for _, agent := range s.agents {
+		agent.Finish()
+		s.publishAgent(agent)
+	}
+	s.agents = nil
 	s.record(event)
 	s.turn, s.submissionID = "", ""
 }

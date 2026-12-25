@@ -52,6 +52,9 @@ type session struct {
 
 	chat                                     *store.Chat
 	prior                                    []store.Message
+	priorAgents                              []store.Agent
+	agents                                   map[string]*store.Agent
+	nativeTurn                               string
 	recorder                                 *store.Recorder
 	nativeID, savedModel, history, saveError string
 	truncated                                bool
@@ -106,6 +109,7 @@ func (b *Bridge) open(d *device, opts sessionOptions, chat *store.Chat, fork boo
 		s.chat = chat
 		s.recorder = store.NewRecorder(chat)
 		s.prior = slices.Clone(chat.Messages)
+		s.priorAgents = slices.Clone(chat.Agents)
 		s.history, s.truncated = historyText(s.prior)
 		for _, m := range s.prior {
 			if m.Role == "user" && m.SubmissionID != "" {
@@ -174,6 +178,7 @@ func (s *session) attachment() object {
 	result := object{"sessionId": s.id, "generation": s.generation, "provider": s.provider, "chatId": s.id, "messages": s.prior}
 	if s.chat != nil {
 		result["chatId"] = s.chat.ID
+		result["agents"] = s.priorAgents
 	}
 	if s.prior == nil {
 		result["messages"] = []store.Message{}
