@@ -11,22 +11,33 @@ function text(value) {
     Buffer.byteLength(value) <= maxText ? value : undefined;
 }
 
-// shortcut: Only literal shell words and a few write forms are recognized; add forms when observed.
+// Treat substitutions as opaque. Only literal filenames can reach the capture notice.
 function shellWords(command) {
   if (typeof command !== 'string' || command.length > maxText) return;
   const words = [];
   let word = '';
   let started = false;
+  let dynamic = false;
+  function endWord() {
+    if (started) words.push(dynamic ? null : word);
+    word = '';
+    started = false;
+    dynamic = false;
+  }
   let quote = '';
   for (let i = 0; i < command.length; i++) {
     const char = command[i];
     if (quote) {
       if (char === quote) quote = '';
-      else if (quote === '"' && /[$`]/u.test(char)) return;
+      else if (quote === '"' && char === '$' && command.startsWith('$(', i)) {
+        const end = command.indexOf(')', i + 2);
+        if (end < 0 || !/^[^()$"`\\]+$/.test(command.slice(i + 2, end))) return;
+        dynamic = true;
+        i = end;
+      } else if (quote === '"' && /[$`]/u.test(char)) return;
       else if (quote === '"' && char === '\\' && /[$`"\\]/u.test(command[i + 1] ?? '')) {
         word += command[++i];
-      }
-      else word += char;
+      } else word += char;
       continue;
     }
     if (char === "'" || char === '"') {
@@ -34,44 +45,53 @@ function shellWords(command) {
       started = true;
       quote = char;
     } else if (char === ' ' || char === '\t') {
-      if (started) words.push(word);
-      word = '';
-      started = false;
-    } else if ('>|&'.includes(char)) {
-      if (started) words.push(word);
-      word = '';
-      started = false;
+      endWord();
+    } else if (char === '\\' && command[i + 1] === "'") {
+      word += command[++i];
+      started = true;
+    } else if ('>|&;\n'.includes(char)) {
+      endWord();
       let operator = char;
-      if (command[i + 1] === char) operator += command[++i];
+      if (command[i + 1] === char && char !== '\n') operator += command[++i];
       if (operator === '&' || operator === '||') return;
       words.push({ operator });
-    } else if (/[$`\\;()<\n\r*?[\]{}]/u.test(char) || (char === '#' && !started)) return;
+    } else if (/[$`\\()<\r]/u.test(char) || (char === '#' && !started)) return;
     else {
+      if ('*?[]{}'.includes(char)) dynamic = true;
       started = true;
       word += char;
     }
     if (words.length > 256) return;
   }
   if (quote) return;
-  if (started) words.push(word);
+  endWord();
   return words;
 }
 
 function shellTargets(command) {
-  let words = shellWords(command);
-  if (!words) return [];
-  if (/^(?:\/(?:usr\/)?bin\/)?(?:bash|zsh|sh)$/u.test(words[0]) &&
+  let words = Array.isArray(command) ? command : shellWords(command);
+  if (!words?.length) return [];
+  if (typeof words[0] === 'string' && /^(?:\/(?:usr\/)?bin\/)?(?:bash|zsh|sh)$/u.test(words[0]) &&
       ['-c', '-lc'].includes(words[1]) && words.length === 3 && typeof words[2] === 'string') {
     words = shellWords(words[2]);
     if (!words) return [];
+  } else if (Array.isArray(command)) return [];
+
+  // A guarded write and its verification are separate commands, even on one line.
+  const targets = [];
+  let start = 0;
+  for (let i = 0; i <= words.length; i++) {
+    if (i !== words.length && ![';', '\n', '&&', '|'].includes(words[i]?.operator)) continue;
+    if (['then', 'else'].includes(words[start])) start++;
+    const part = words.slice(start, i);
+    if (['cd', 'pushd', 'popd'].includes(part[0])) return [];
+    if (!part.includes(null)) targets.push(...simpleTargets(part));
+    start = i + 1;
   }
-  const separator = words.findIndex(word => word?.operator === '&&');
-  if (separator !== -1) {
-    const prefix = words.slice(0, separator);
-    if (prefix[0] !== 'mkdir' || prefix[1] !== '-p' || prefix.length < 3 ||
-        prefix.slice(2).some(word => !validPath(word) || word.startsWith('-'))) return [];
-    words = words.slice(separator + 1);
-  }
+  return targets;
+}
+
+function simpleTargets(words) {
   const operators = words.filter(word => typeof word === 'object');
   const last = words.at(-1);
   if (!validPath(last) || last.startsWith('-') || last === '--') return [];
@@ -79,12 +99,7 @@ function shellTargets(command) {
       (words.length === 2 || ['printf', 'echo', 'cat'].includes(words[0]))) {
     return [{ path: last, kind: 'write' }];
   }
-  if (operators.length === 1 && operators[0].operator === '|') {
-    const pipe = words.indexOf(operators[0]);
-    if (!['printf', 'echo', 'cat'].includes(words[0])) return [];
-    words = words.slice(pipe + 1);
-    if (words[0] !== 'tee') return [];
-  } else if (operators.length) return [];
+  if (operators.length) return [];
   const args = words.slice(1);
   if (['tee', 'touch', 'rm'].includes(words[0])) {
     if (['-a', '-f'].includes(args[0])) {
