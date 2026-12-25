@@ -24,6 +24,7 @@ export function createClaudeAdapter(session, sendLine, publish, failSession, res
   let hasText;
   let cancelled;
   let missingSession = false;
+  let providerError;
 
   function request(subtype, params = {}) {
     const request_id = randomUUID();
@@ -181,12 +182,13 @@ export function createClaudeAdapter(session, sendLine, publish, failSession, res
       }
       return true;
     }
+    if (type === 'assistant' && typeof message.error === 'string') providerError = message.error;
     if (!session.ready && type === 'result') {
       // Only a missing transcript permits a new process. Account and policy errors must stop here.
       missingSession = Boolean(resumeId && message.subtype === 'error_during_execution' &&
         message.is_error === true && Array.isArray(message.errors) && message.errors.length === 1 &&
         message.errors[0] === 'No conversation found with session ID: ' + resumeId);
-      if (!missingSession) failSession(session, 'Claude could not open this session. Check Claude Code sign-in and access.');
+      if (!missingSession) failSession(session, 'Claude could not open this session. Check Claude Code sign-in and access.', message.errors?.[0]);
       return true;
     }
     if (session_id && persist && session_id !== nativeId) {
@@ -203,7 +205,7 @@ export function createClaudeAdapter(session, sendLine, publish, failSession, res
       active = undefined;
       publish(session, 'turn_completed', {
         turnId, status: cancelled ? 'cancelled' : failed ? 'failed' : 'completed',
-        ...(failed && !cancelled && { error: 'Claude could not complete this turn. Check Claude Code sign-in, model access and usage limits.' }),
+        ...(failed && !cancelled && { error: { code: providerError, message: 'Claude could not complete this turn.' } }),
       });
     } else if (type === 'stream_event' && !message.parent_tool_use_id) {
       const event = message.event;
@@ -247,6 +249,7 @@ export function createClaudeAdapter(session, sendLine, publish, failSession, res
     selectModel,
     input(text) {
       active = session.turn;
+      providerError = undefined;
       cancelled = hasText = false;
       streamed.clear();
       streamingId = undefined;

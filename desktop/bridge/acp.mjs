@@ -197,6 +197,9 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
           throw new Error('The harness returned a different session. The saved session was preserved.');
         }
       } catch (error) {
+        if (provider === 'dsh' && error.message === `session is not resumable: ${session.resumeId}`) {
+          throw Object.assign(error, { recovery: 'resume_unavailable' });
+        }
         const missing = error.message === 'Session not found' ||
           error.message === `Session not found: ${session.resumeId}`;
         if (error.code !== -32601 && !missing) throw error;
@@ -230,8 +233,8 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       if (pending.method === 'initialize' && !message.error) {
         initialized = true;
         sendLine(session, { jsonrpc: '2.0', method: 'initialized', params: {} });
-        startSession(message.result.agentCapabilities).catch(() =>
-          failSession(session, `Could not open ${provider}. Check sign-in and session access, then reopen this chat. The saved session was preserved.`));
+        startSession(message.result.agentCapabilities).catch(cause =>
+          failSession(session, `Could not open ${provider}. The saved session was preserved.`, cause));
       }
       return true;
     }
@@ -280,7 +283,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
         protocolVersion: 1,
         clientCapabilities: {},
         clientInfo: { name: 'ragflow-desktop-harness', version: '0.1.0' },
-      }).catch(() => failSession(session, `Could not initialize ${provider}. Check the installed version and sign-in.`));
+      }).catch(cause => failSession(session, `Could not initialize ${provider}. Check the installed version and sign-in.`, cause));
     },
     handle,
     close() {

@@ -15,7 +15,7 @@ function safeProviderError(params) {
   const error = params?.error || {};
   return {
     message: typeof error.message === 'string' ? error.message.slice(0, 500) : 'Codex provider error',
-    code: typeof error.codexErrorInfo === 'object' ? Object.keys(error.codexErrorInfo) : [],
+    code: error.codexErrorInfo && typeof error.codexErrorInfo === 'object' ? Object.keys(error.codexErrorInfo) : error.codexErrorInfo,
     willRetry: Boolean(params?.willRetry),
   };
 }
@@ -220,7 +220,7 @@ export function createCodexAdapter(session, sendLine, publish, failSession) {
       if (pending.method === 'initialize' && !message.error) {
         initialized = true;
         sendLine(session, { jsonrpc: '2.0', method: 'initialized' });
-        startThread().catch(() => failSession(session, 'Could not open Codex. Check sign-in and session access, then reopen this chat. The saved session was preserved.'));
+        startThread().catch(cause => failSession(session, 'Could not open Codex. The saved session was preserved.', cause));
       }
       return true;
     }

@@ -262,6 +262,9 @@ function publish(session, type, data = {}) {
   const managedTurn = session.turn;
   if (session.finished && type !== 'terminal') return;
   if (session.stopping && !['terminal', 'error', 'history_changed'].includes(type)) return;
+  if (type === 'provider_error' || (type === 'turn_completed' && data.error)) {
+    data.recovery ??= recoveryReason(data.error);
+  }
   if (type === 'models') {
     const choices = data.choices.filter(item => typeof item.value === 'string' && item.value.length && typeof item.label === 'string');
     data = session.models = {
@@ -389,6 +392,7 @@ async function finishSession(session, reason, code = null, signal = null) {
   if (session.finished || session.finalizing) return;
   session.finalizing = true;
   session.contextController?.abort();
+  const unexpected = !session.stopping;
   session.stopping = true;
   session.ready = false;
   if (session.cancelTimer) clearTimeout(session.cancelTimer);
@@ -415,7 +419,8 @@ async function finishSession(session, reason, code = null, signal = null) {
   session.finished = true;
   setTimeout(() => sessions.delete(session.id), 60_000).unref();
   session.state = reason === 'completed' ? 'completed' : 'failed';
-  publish(session, 'terminal', { reason, code, signal, error: session.saveError });
+  publish(session, 'terminal', { reason, code, signal, error: session.saveError,
+    recovery: unexpected ? 'interrupted' : undefined });
   for (const stream of session.streams) stream.end();
   session.streams.clear();
   await cleanup;
@@ -423,11 +428,21 @@ async function finishSession(session, reason, code = null, signal = null) {
   session.resolveClosed();
 }
 
-function failSession(session, reason) {
+// Classify diagnostics locally. Never forward raw startup errors, IDs or native log output.
+function recoveryReason(error) {
+  if (error?.willRetry) return 'retrying';
+  const detail = [error?.code, error?.message ?? error].join(' ');
+  if (/unauthorized|unauthenticated|authentication[_ ](?:required|failed)|not logged in|please (?:log|sign) in|invalid.api.key|\b401\b/i.test(detail)) return 'sign_in';
+  if (/rate.limit|usage.limit|quota|\b429\b/i.test(detail)) return 'limit';
+  if (/model.{0,40}(unavailable|not found|not supported|access denied)|modelnotfound/i.test(detail)) return 'model';
+  return 'interrupted';
+}
+
+function failSession(session, reason, cause) {
   if (session.finished || session.failing) return;
   session.failing = true;
   session.state = 'failed';
-  publish(session, 'error', { error: reason });
+  publish(session, 'error', { error: reason, recovery: cause?.recovery ?? recoveryReason(cause) });
   stopSession(session);
 }
 
@@ -750,7 +765,7 @@ async function handle(req, res) {
         const { id, provider, createdAt, messages } = await chats.get(parts[2]);
         return json(res, 200, { id, provider, createdAt, messages });
       }
-      if (req.method === 'POST' && parts.length === 4 && parts[3] === 'resume') {
+      if (req.method === 'POST' && parts.length === 4 && ['resume', 'continue-text'].includes(parts[3])) {
         const id = parts[2];
         if (!/^session_[a-f0-9]{24}$/.test(id)) return json(res, 400, {error: 'Invalid chat ID'});
         const active = openChats.get(id);
@@ -771,8 +786,12 @@ async function handle(req, res) {
           if (!await available(commands[chat.provider] ?? {})) {
             return json(res, 409, { error: 'The saved chat’s harness is unavailable on this desktop.' });
           }
-          const session = await createSession({provider: chat.provider, saveChat: true}, device, chat);
-          return json(res, 201, { sessionId: session.id, provider: chat.provider, messages: chat.messages });
+          // Explicit continuation forks the text, leaving the old native session recoverable.
+          const fork = parts[3] === 'continue-text';
+          if (fork && !savedContext(chat.messages)) return json(res, 409, { error: 'No completed messages to share.' });
+          const source = fork ? { messages: chat.messages } : chat;
+          const session = await createSession({provider: chat.provider, saveChat: true}, device, source);
+          return json(res, 201, { sessionId: session.id, chatId: session.chatId, provider: chat.provider, messages: chat.messages });
         } finally {
           if (openChats.get(id) === null) openChats.delete(id);
         }
@@ -937,7 +956,7 @@ async function handle(req, res) {
       try {
         await session.adapter.input(input);
       } catch (error) {
-        if (session.turn === turn) publish(session, 'turn_completed', { status: 'failed' });
+        if (session.turn === turn) publish(session, 'turn_completed', { status: 'failed', recovery: recoveryReason(error) });
         throw error;
       }
       return noContent(res);

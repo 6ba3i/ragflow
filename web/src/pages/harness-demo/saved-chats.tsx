@@ -14,6 +14,7 @@ export type Entry = {
 export type Chat = {
   provider: ProviderName;
   sessionId?: string;
+  chatId?: string;
   messages: {
     id: string;
     role: string;

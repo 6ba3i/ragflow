@@ -55,7 +55,21 @@ type Models = {
   requestedModel?: string;
   error?: string;
 };
+const recoveryHelp = {
+  retrying:
+    'The provider is retrying. Wait for its result before sending again.',
+  sign_in: 'Sign in through the provider’s desktop CLI, then reopen this chat.',
+  limit: 'The provider reported a usage limit. Wait before trying again.',
+  model:
+    'The selected model is unavailable. Choose an available model or reopen this chat.',
+  resume_unavailable:
+    'DeepSeek cannot reopen this session. You can start a separate chat with completed text. The original will stay saved.',
+  interrupted:
+    'The session was interrupted. Check for partial results before sending again.',
+};
+
 type BridgeEvent = NativeRequestEvent & {
+  recovery?: keyof typeof recoveryHelp;
   id: string;
   sequence?: number;
   turnId?: string;
@@ -359,6 +373,14 @@ export default function HarnessDemo() {
     !!startup &&
     events.at(-1)?.type !== 'terminal';
   const [turnActive, setTurnActive] = useState(false);
+  const [recovery, setRecovery] = useState<BridgeEvent['recovery']>();
+  const [stalled, setStalled] = useState(false);
+  useEffect(() => {
+    setStalled(false);
+    if (!turnActive || streamError) return;
+    const timer = window.setTimeout(() => setStalled(true), 90_000);
+    return () => window.clearTimeout(timer);
+  }, [events, turnActive, streamError]);
   const [models, setModels] = useState<Models>();
   const [selecting, setSelecting] = useState(false);
   const working = ready && (sending || turnActive || selecting);
@@ -632,13 +654,17 @@ export default function HarnessDemo() {
   }
 
   const startSession = useCallback(
-    async (target: Entry | ProviderName) => {
+    async (target: Entry | ProviderName, fork = false) => {
       if (!canSwitch || !bridge) return;
+      const reopening =
+        typeof target !== 'string' && target.id === chatId && !unsaved;
       if (
+        !reopening &&
         hasUnsavedText &&
         !window.confirm('Leave this chat and discard unsaved text?')
       )
         return;
+      setRecovery(undefined);
       setChoosing(false);
       setBusy(true);
       setError('');
@@ -670,9 +696,12 @@ export default function HarnessDemo() {
           const path = '/v1/chats/' + target.id;
           let chat: Chat;
           try {
-            chat = await bridgeRequest<Chat>(path + '/resume', {
-              method: 'POST',
-            });
+            chat = await bridgeRequest<Chat>(
+              path + (fork ? '/continue-text' : '/resume'),
+              {
+                method: 'POST',
+              },
+            );
           } catch (cause) {
             // Keep the transcript accessible when the agent is offline or open elsewhere.
             chat = await bridgeRequest<Chat>(path);
@@ -690,14 +719,16 @@ export default function HarnessDemo() {
             })),
           );
           setSelectedProvider(chat.provider);
-          setChatId(target.id);
+          setChatId(chat.chatId ?? target.id);
           if (chat.sessionId) setSession({ id: chat.sessionId, capability });
         }
         setModels(undefined);
         setShowEarlier(false);
         setUnsaved('');
-        setPendingText('');
-        setMessage('');
+        if (!reopening) {
+          setPendingText('');
+          setMessage('');
+        }
       } catch (cause) {
         setError(
           cause instanceof Error ? cause.message : 'Could not open chat.',
@@ -710,6 +741,8 @@ export default function HarnessDemo() {
       bridge,
       bridgeRequest,
       canSwitch,
+      chatId,
+      unsaved,
       capability,
       closeSession,
       datasetIds,
@@ -814,6 +847,23 @@ export default function HarnessDemo() {
             setUnsaved('');
             setHistoryVersion((n) => n + 1);
             continue;
+          }
+          if (event.recovery) setRecovery(event.recovery);
+          else if (
+            [
+              'turn_started',
+              'user_message',
+              'turn_completed',
+              'ready',
+            ].includes(event.type)
+          ) {
+            setRecovery((current) =>
+              event.type === 'turn_completed' &&
+              event.status === 'failed' &&
+              current !== 'retrying'
+                ? current
+                : undefined,
+            );
           }
           if (event.type === 'turn_started' || event.type === 'user_message')
             setTurnActive(true);
@@ -1290,6 +1340,37 @@ export default function HarnessDemo() {
                           </div>
                         </div>
                         {streamError && <div role="status">{streamError}</div>}
+                        {stalled && (
+                          <p role="status">
+                            No new activity for 90 seconds. Check for a pending
+                            request, wait or cancel the turn.
+                          </p>
+                        )}
+                        {recovery && (
+                          <p role="status">{recoveryHelp[recovery]}</p>
+                        )}
+                        {savedChat && !sessionId && !unsaved && (
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              className="btn ghost sm"
+                              disabled={!canSwitch}
+                              onClick={() => void startSession(savedChat)}
+                            >
+                              Reopen this chat
+                            </button>
+                            {recovery === 'resume_unavailable' && (
+                              <button
+                                className="btn ghost sm"
+                                disabled={!canSwitch}
+                                onClick={() =>
+                                  void startSession(savedChat, true)
+                                }
+                              >
+                                Continue with saved text in a new chat
+                              </button>
+                            )}
+                          </div>
+                        )}
                         {pendingText && !sending && (
                           <div className="info-note">
                             <details>
