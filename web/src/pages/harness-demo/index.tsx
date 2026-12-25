@@ -121,15 +121,10 @@ async function reattach(
 }
 
 function transcriptRows(chat: Chat): BridgeEvent[] {
-  return [
-    ...chat.messages.map(({ id, role, text, status, decisions }) => ({
-      id,
-      decisions,
-      text,
-      status,
-      type: role === 'user' ? 'user_message' : 'assistant_message',
-    })),
-    ...(chat.agents ?? []).map((agent) => ({
+  const agentsByTurn = new Map<string, BridgeEvent[]>();
+  for (const agent of chat.agents ?? []) {
+    const rows = agentsByTurn.get(agent.turnId ?? '') ?? [];
+    rows.push({
       id: `agent:${agent.turnId}:${agent.id}`,
       type: 'agent_update',
       agentId: agent.id,
@@ -140,8 +135,21 @@ function transcriptRows(chat: Chat): BridgeEvent[] {
       description: agent.description,
       status: agent.status,
       activity: agent.activity,
-    })),
-  ];
+    });
+    agentsByTurn.set(agent.turnId ?? '', rows);
+  }
+  return chat.messages.flatMap(
+    ({ id, role, text, status, decisions, turnId }) => [
+      {
+        id,
+        decisions,
+        text,
+        status,
+        type: role === 'user' ? 'user_message' : 'assistant_message',
+      },
+      ...(role === 'user' ? (agentsByTurn.get(turnId ?? '') ?? []) : []),
+    ],
+  );
 }
 
 const knownProviders: Provider[] = [

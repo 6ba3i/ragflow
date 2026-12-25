@@ -30,6 +30,7 @@ export type Chat = {
     id: string;
     role: string;
     text: string;
+    turnId?: string;
     status?: string;
     decisions?: { status: string; outcome?: string }[];
   }[];
