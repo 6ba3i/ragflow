@@ -1,4 +1,6 @@
 import http from 'node:http';
+import { createApprovalDelegation } from './delegation.mjs';
+import { startCompanion } from './companion.mjs';
 import { once } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -63,6 +65,29 @@ const PROVIDERS = ['codex', 'codebuddy', 'dsh', 'claude'];
 const sessions = new Map();
 const devices = new Map();
 const openChats = new Map();
+const delegation = createApprovalDelegation({devices, sessions});
+let companion;
+
+function respondDelegated(device, requestId, body) {
+  const session = delegation.resolve(device, requestId);
+  respondToRequest(session, 'approval', { requestId, decision: body.decision });
+}
+
+function registerDevice(req, approvalOnly = false) {
+  const address = req.socket.remoteAddress;
+  const id = opaqueId('device');
+  const ttl = 8 * 60 * 60_000;
+  const device = {
+    id, address, origin: req.headers.origin, approvalOnly,
+    local: !approvalOnly && ['127.0.0.1', '::1'].includes(address),
+    expires: Date.now() + ttl,
+    capability: id + '.' + randomBytes(32).toString('base64url'),
+  };
+  device.timer = setTimeout(() => revoke(device), ttl);
+  device.timer.unref();
+  devices.set(id, device);
+  return device;
+}
 
 function revoke(device) {
   devices.delete(device.id);
@@ -76,12 +101,13 @@ function revoke(device) {
   }
 }
 
-function currentDevice(req) {
+function currentDevice(req, companionOrigin) {
   const authorization = req.headers.authorization || '';
   if (!authorization.startsWith('Bearer ')) return;
   const presented = authorization.slice(7);
   const device = devices.get(presented.split('.')[0]);
-  if (device && device.address === req.socket.remoteAddress && device.origin === req.headers.origin &&
+  if (device && device.approvalOnly === Boolean(companionOrigin) &&
+      device.address === req.socket.remoteAddress && device.origin === (companionOrigin ?? req.headers.origin) &&
       device.expires > Date.now() && secureEquals(presented, device.capability)) return device;
 }
 let stopping = false;
@@ -171,9 +197,9 @@ function requestOriginAllowed(req) {
 
 let approvalPending = false;
 
-async function allowRemoteBrowser(req, res) {
+async function allowRemoteBrowser(req, res, approvalOnly = false) {
   const { remoteAddress, localAddress } = req.socket;
-  if (remoteAddress === localAddress || remoteAddress === '127.0.0.1' || remoteAddress === '::1') return true;
+  if (!approvalOnly && (remoteAddress === localAddress || remoteAddress === '127.0.0.1' || remoteAddress === '::1')) return true;
   if (approvalPending) {
     json(res, 429, { error: 'Another connection is waiting for approval. Reconnect shortly.' });
     return false;
@@ -182,7 +208,8 @@ async function allowRemoteBrowser(req, res) {
   try {
     await promisify(execFile)('/usr/bin/zenity', [
       '--question', '--default-cancel', '--timeout=30', '--title=RAGFlow Desktop',
-      `--text=Allow ${remoteAddress} to run your signed-in harnesses and respond to their permission requests for up to 8 hours?`,
+      approvalOnly ? `--text=Pair ${remoteAddress} for approvals only for up to 8 hours? Select a live chat separately to share its proposed actions.`
+        : `--text=Allow ${remoteAddress} to run your signed-in harnesses and respond to their permission requests for up to 8 hours?`,
     ], { timeout: 32000 });
     return !res.destroyed;
   } catch {
@@ -750,18 +777,7 @@ async function handle(req, res) {
     let device = currentDevice(req);
     if (!device) {
       if (!await allowRemoteBrowser(req, res)) return;
-      const address = req.socket.remoteAddress;
-      const id = opaqueId('device');
-      const ttl = 8 * 60 * 60_000;
-      device = {
-        id, address, origin: req.headers.origin,
-        local: ['127.0.0.1','::1'].includes(address),
-        expires: Date.now() + ttl,
-        capability: id + '.' + randomBytes(32).toString('base64url'),
-      };
-      device.timer = setTimeout(() => revoke(device), ttl);
-      device.timer.unref();
-      devices.set(id, device);
+      device = registerDevice(req);
     }
     return json(res, 200, { capability: device.capability, local: device.local });
   }
@@ -848,11 +864,18 @@ async function handle(req, res) {
       return json(res, error.status || 500, { error: error.status ? error.message : 'Memory operation failed' });
     }
   }
+  if (parts[1] === 'approval-inbox' && !device.local) {
+    if (req.method === 'GET' && parts.length === 2) return json(res, 200, delegation.inbox(device));
+    if (req.method === 'POST' && parts.length === 3) {
+      respondDelegated(device, parts[2], await readBody(req, 16 * 1024));
+      return noContent(res);
+    }
+  }
   if (parts[1] === 'devices') {
     if (!device.local) return rejectBoundary(res);
     if (req.method === 'GET') {
       const remote = [...devices.values()].filter(item => !item.local)
-        .map(({id,address,expires}) => ({id,address,expires}));
+        .map(({id,address,expires,approvalOnly}) => ({id,address,expires,approvalOnly}));
       return json(res,200,{devices:remote});
     }
     const target = devices.get(parts[2]);
@@ -864,7 +887,8 @@ async function handle(req, res) {
   }
   if (req.method === 'GET' && url.pathname === '/v1/providers') {
     return json(res, 200, {
-      ...(device.local && { build, workspace }),
+      deviceLabel: device.id.slice(-8),
+      ...(device.local && { build, workspace, companionOrigin: companion && process.env.RAGFLOW_APPROVAL_ORIGIN }),
       providers: await Promise.all(PROVIDERS.map(async (provider) => ({
         provider,
         configured: Boolean(commands[provider].executable),
@@ -907,6 +931,13 @@ async function handle(req, res) {
   const sessionId = parts[2];
   const session = safeSession(sessionId, device, res);
   if (!session) return;
+  if (parts[3] === 'approval-device' && parts.length === 4) {
+    if (req.method === 'GET') return json(res, 200, delegation.get(session, device));
+    if (req.method === 'PUT') {
+      const { deviceId } = await readBody(req, 1024);
+      return json(res, 200, delegation.set(session, device, deviceId));
+    }
+  }
   if (req.method === 'GET' && parts[3] === 'events') {
     const since = Number(url.searchParams.get('since') ?? 0);
     if (!Number.isSafeInteger(since) || since < 0 || since > session.sequence) {
@@ -1047,12 +1078,15 @@ async function handle(req, res) {
 }
 
 const server = http.createServer((req, res) => {
-  handle(req, res).catch(() => json(res, 400, { error: 'invalid bridge request' }));
+  handle(req, res).catch(error => json(res, error.status ?? 400,
+    { error: error.status ? error.message : 'invalid bridge request' }));
 });
 
 export async function shutdown() {
   if (stopping) return;
   stopping = true;
+  companion?.close();
+  companion?.closeAllConnections();
   const closed = new Promise((resolve) => server.close(resolve));
   const active = [...sessions.values()];
   for (const session of active) stopSession(session);
@@ -1065,4 +1099,13 @@ process.once('SIGTERM', shutdown);
 await mkdir(BRIDGE_HOME, { recursive: true, mode: 0o700 });
 server.listen(BRIDGE_PORT, BRIDGE_HOST);
 await once(server, 'listening');
+companion = await startCompanion({
+  authorize: (req, res) => allowRemoteBrowser(req, res, true),
+  createDevice(req) {
+    const device = registerDevice(req, true);
+    return { capability: device.capability, label: device.id.slice(-8) };
+  },
+  currentDevice, inbox: delegation.inbox, respond: respondDelegated, revoke,
+});
+if (stopping) companion?.close();
 process.stderr.write(`RAGFlow bridge listening on ${BRIDGE_HOST}:${BRIDGE_PORT}\n`);

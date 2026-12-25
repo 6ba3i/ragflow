@@ -34,6 +34,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Routes } from '@/routes-base';
 import { NativeRequest, type NativeRequestEvent } from './native-request';
+import { ApprovalDelegation, ApprovalInbox } from './approval-devices';
 import './styles.css';
 
 type Provider = {
@@ -47,6 +48,8 @@ type Discovery = {
   providers: Provider[];
   build?: { version?: string; revision: string };
   workspace?: string;
+  deviceLabel?: string;
+  companionOrigin?: string;
 };
 
 type Models = {
@@ -448,7 +451,7 @@ export default function HarnessDemo() {
 
   const lastCapability = useRef('');
   const [devices, setDevices] = useState<
-    { id: string; address: string; expires: number }[]
+    { id: string; address: string; expires: number; approvalOnly?: boolean }[]
   >([]);
   const bridgeRequest = useCallback(
     <T,>(path: string, init?: RequestInit) =>
@@ -462,15 +465,25 @@ export default function HarnessDemo() {
   useEffect(() => {
     if (view !== 'harnesses' || !bridge?.local) return;
     const controller = new AbortController();
-    void bridgeRequest<{ devices: typeof devices }>('/v1/devices', {
-      signal: controller.signal,
-    })
-      .then((result) => setDevices(result.devices))
-      .catch(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    async function refreshDevices() {
+      try {
+        const result = await bridgeRequest<{ devices: typeof devices }>(
+          '/v1/devices',
+          { signal: controller.signal },
+        );
+        if (!controller.signal.aborted) setDevices(result.devices);
+      } catch {
         if (!controller.signal.aborted)
           setConnectionError('Could not load approved browsers');
-      });
-    return () => controller.abort();
+      }
+      if (!controller.signal.aborted) timer = setTimeout(refreshDevices, 5000);
+    }
+    void refreshDevices();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
   }, [view, bridge, bridgeRequest]);
 
   async function revokeDevice(id: string) {
@@ -1100,6 +1113,7 @@ export default function HarnessDemo() {
 
   return (
     <div className="harness-demo window">
+      {bridge && !bridge.local && <ApprovalInbox request={bridgeRequest} />}
       <div className="app-shell">
         <aside className="app-sidebar">
           <div className="side-brand">
@@ -1611,6 +1625,9 @@ export default function HarnessDemo() {
                       </div>
                       <div className="endpoint-meta">
                         <span>Browser origin · {window.location.origin}</span>
+                        {bridge && !bridge.local && (
+                          <span>Pairing ID · {bridge.deviceLabel}</span>
+                        )}
                       </div>
                       <div className="memory-config-foot">
                         <span className="view-sub" role="status">
@@ -1636,7 +1653,21 @@ export default function HarnessDemo() {
                     </div>
                     {bridge?.local && (
                       <div className="card">
-                        <h3>Approved remote browsers</h3>
+                        <h3>Approval devices</h3>
+                        <p className="view-sub">
+                          {bridge.companionOrigin
+                            ? 'Open on a phone to request pairing · ' +
+                              bridge.companionOrigin
+                            : 'Approval-only HTTPS pairing is off. Configure the optional companion to pair a phone.'}
+                        </p>
+                        {sessionId && (
+                          <ApprovalDelegation
+                            key={sessionId}
+                            devices={devices}
+                            sessionId={sessionId}
+                            request={bridgeRequest}
+                          />
+                        )}
                         {devices.length === 0 && (
                           <p className="view-sub">
                             No remote browsers approved
@@ -1645,8 +1676,11 @@ export default function HarnessDemo() {
                         {devices.map((device) => (
                           <div className="server-row" key={device.id}>
                             <span>
-                              {device.address} · expires{' '}
-                              {dayjs(device.expires).format('HH:mm')}
+                              {device.address} · {device.id.slice(-8)} ·{' '}
+                              {device.approvalOnly
+                                ? 'Approvals only'
+                                : 'Harness access'}{' '}
+                              · expires {dayjs(device.expires).format('HH:mm')}
                             </span>
                             <button
                               className="btn ghost sm"
