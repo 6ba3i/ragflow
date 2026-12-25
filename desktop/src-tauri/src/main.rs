@@ -1,8 +1,8 @@
 //! RAGFlow desktop shell.
 //!
 //! The Go engine serves the embedded frontend on loopback. On Linux the
-//! harness bridge supervises that engine and publishes its URL once both
-//! services are listening. The shell owns the supervisor's stdin pipe.
+//! engine also serves the harness bridge and publishes its URL once both
+//! services are listening. The shell owns the engine's stdin pipe.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -172,7 +172,7 @@ fn main() {
 fn kill_sidecar(child: &mut Child) {
     #[cfg(target_os = "linux")]
     {
-        // The supervisor and its descendants share a private process group.
+        // The engine and its descendants share a private process group.
         let _ = Command::new("kill")
             .args(["-KILL", "--", &format!("-{}", child.id())])
             .stderr(Stdio::null())
@@ -291,16 +291,26 @@ fn spawn_sidecar(
 
     let resources = app.path().resource_dir()?;
     let mut command = if cfg!(target_os = "linux") {
-        let mut supervisor = Command::new("flock");
-        supervisor
+        let mut engine = Command::new("flock");
+        engine
             .args(["-n", "-F"])
             .arg(ready_file.with_file_name("desktop.lock"))
-            .arg("node")
-            .arg(resources.join("binaries/bridge/native.mjs"))
             .arg(&exe)
+            .arg("--ui-ready-file")
             .arg(ready_file)
+            .env("RAGFLOW_DESKTOP_HARNESS", "1")
+            .env(
+                "RAGFLOW_HARNESS_VERSION",
+                app.package_info().version.to_string(),
+            )
             .stdin(Stdio::piped());
-        supervisor
+        if std::env::var_os("RAGFLOW_HARNESS_RES").is_none() {
+            engine.env(
+                "RAGFLOW_HARNESS_RES",
+                resources.join("binaries/harness-res"),
+            );
+        }
+        engine
     } else {
         let mut engine = Command::new(&exe);
         engine

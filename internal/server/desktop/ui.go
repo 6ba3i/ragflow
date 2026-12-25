@@ -41,6 +41,7 @@ import (
 var uiServer struct {
 	once sync.Once
 	err  error
+	stop func()
 }
 
 // startUIServer serves the bundled frontend on a loopback port and, when
@@ -61,12 +62,31 @@ func StartUIServer(ctx context.Context, arguments *bootstrap.ServerArgs) error {
 			uiServer.err = fmt.Errorf("serve the web UI: %w", err)
 			return
 		}
-		go func() {
-			<-ctx.Done()
+		stopBridge, err := startHarness(ctx, uiURL, cfg.GetAPIServerConfig().HTTPPort)
+		if err != nil {
 			shutdown()
-		}()
+			uiServer.err = err
+			return
+		}
+		var once sync.Once
+		uiServer.stop = func() {
+			once.Do(func() {
+				if err := stopBridge(); err != nil {
+					common.Error("Failed to stop harness bridge", err)
+				}
+				shutdown()
+			})
+		}
+		go func(stop func()) {
+			<-ctx.Done()
+			stop()
+		}(uiServer.stop)
 		common.Info("Web UI served", zap.String("url", uiURL))
 		if arguments.UIReadyFile == nil || *arguments.UIReadyFile == "" {
+			return
+		}
+		if err := ctx.Err(); err != nil {
+			uiServer.err = err
 			return
 		}
 		if err := writeUIReadyFile(*arguments.UIReadyFile, uiURL); err != nil {
@@ -74,6 +94,12 @@ func StartUIServer(ctx context.Context, arguments *bootstrap.ServerArgs) error {
 		}
 	})
 	return uiServer.err
+}
+
+func StopUIServer() {
+	if uiServer.stop != nil {
+		uiServer.stop()
+	}
 }
 
 func loopback(port int) string {
@@ -95,11 +121,11 @@ func writeUIReadyFile(path, uiURL string) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0o644); err != nil {
+	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, path); err == nil {
@@ -108,5 +134,5 @@ func writeUIReadyFile(path, uiURL string) error {
 	// Windows refuses the rename when the reader has the target open; the shell
 	// deletes the file before spawning, so a plain write is a correct fallback.
 	_ = os.Remove(tmp)
-	return os.WriteFile(path, payload, 0o644)
+	return os.WriteFile(path, payload, 0o600)
 }

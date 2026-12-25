@@ -1,12 +1,12 @@
 {
   "productName": "RAGFlow Harness",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "mainBinaryName": "ragflow-harness",
   "identifier": "ai.infini.ragflow.harness",
   "bundle": {
     "linux": {
       "deb": {
-        "depends": ["nodejs (>= 20)", "util-linux"]
+        "depends": ["util-linux"]
       }
     },
     "targets": [
@@ -15,7 +15,7 @@
     ],
     "resources": [
       "binaries/ragflow-desktop",
-      "binaries/bridge",
+      "binaries/harness-res",
       "resource",
       "conf",
       "deepdoc",

@@ -1159,6 +1159,11 @@ build_go_binaries() {
                 ;;
         esac
     fi
+    if [ "$label" = desktop ] && [ "$TARGET_OS" = linux ]; then
+        local harness_revision
+        harness_revision="$(git -C "$PROJECT_ROOT" describe --always --dirty --abbrev=12 2>/dev/null || printf unknown)"
+        go_ldflags="${go_ldflags:+$go_ldflags }-X ragflow/internal/server/desktop.HarnessRevision=$harness_revision"
+    fi
     local build_flags=()
     [ -n "$go_ldflags" ] && build_flags=(-ldflags="$go_ldflags")
 

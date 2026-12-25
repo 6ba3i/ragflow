@@ -183,34 +183,47 @@ func printHelp(_ *bootstrap.ServerArgs) {
 }
 
 func main() {
+	if err := runMain(); err != nil {
+		fmt.Fprintf(os.Stderr, "RAGFlow failed: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runMain() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 	defer cancel()
 
+	if handled, err := desktop.RunHarnessMCP(ctx); handled {
+		return err
+	}
+
 	arguments, err := parseArgsFrom(os.Args)
 	if err != nil {
-		fmt.Printf("Failed to parse arguments: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("parse arguments: %w", err)
 	}
 
 	if *arguments.HelpFlag {
 		printHelp(arguments)
-		return
+		return nil
 	}
 
 	if *arguments.VersionFlag {
 		fmt.Printf("RAGFlow version: %s\n", common.GetRAGFlowVersion())
-		return
+		return nil
 	}
 
+	if err := desktop.PrepareHarness(ctx, cancel, arguments); err != nil {
+		return err
+	}
 	// What the build tag changes: the desktop build boots its in-process
 	// backends here, before the configuration is read, and stops them on the way
 	// out. The server build starts none, so its stop function does nothing.
 	stopBackends, err := desktop.StartDesktopBackends(ctx, arguments)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to start the desktop backends: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("start desktop backends: %w", err)
 	}
 	defer stopBackends()
+	defer desktop.StopUIServer()
 
 	// --ui (desktop build) serves the bundled frontend once the servers report
 	// ready: the UI proxies to them, so it must not listen before they do. Every
@@ -225,10 +238,7 @@ func main() {
 		return desktop.StartUIServer(ctx, arguments)
 	}
 
-	if err = runServer(ctx, cancel, arguments); err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to start RAGFlow: %v\n", err)
-		os.Exit(1)
-	}
+	return runServer(ctx, cancel, arguments)
 }
 
 func runServer(ctx context.Context, _ context.CancelFunc, arguments *bootstrap.ServerArgs) error {

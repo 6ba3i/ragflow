@@ -49,3 +49,5 @@ func StartUIServer(_ context.Context, arguments *bootstrap.ServerArgs) error {
 func RegisterSettingsFlag(*kingpin.Application, *bootstrap.ServerArgs) {}
 
 func PrintSettingsFlagHelp() {}
+
+func StopUIServer() {}

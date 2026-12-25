@@ -53,10 +53,9 @@ else
 fi
 
 if [ "$(uname -s)" = Linux ]; then
-  bridge="$here/src-tauri/binaries/bridge"
-  mkdir -p "$bridge/res"
-  cp "$here"/bridge/{acp,activity,changes,claude,codex,companion,delegation,mcp,memory,native,server,targets}.mjs "$bridge/"
-  cp "$here"/../internal/rag/res/{ner,synonym}.json "$bridge/res/"
+  resources="$here/src-tauri/binaries/harness-res"
+  mkdir -p "$resources"
+  cp "$here"/../internal/rag/res/{ner,synonym}.json "$resources/"
 fi
 
 # The engine's native dependencies are DLLs on Windows (office_oxide, pdfium,

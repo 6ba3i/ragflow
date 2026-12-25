@@ -169,26 +169,12 @@ echo "=== staging bundle inputs ==="
 regen_icons
 bash "$here/stage-sidecar.sh"
 bash "$here/stage-resources.sh"
-if [ "$(uname -s)" = Linux ]; then
-  node --input-type=module - "$here/src-tauri/binaries/bridge/build.json" "$here/src-tauri/tauri.linux.conf.json" <<'NODE'
-import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
-let revision = 'unknown';
-try {
-  revision = execFileSync('git', ['describe', '--always', '--dirty', '--abbrev=12'], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-  }).trim();
-} catch {}
-const { version } = JSON.parse(readFileSync(process.argv[3], 'utf8'));
-writeFileSync(process.argv[2], JSON.stringify({ version, revision }) + '\n');
-NODE
-fi
-
 if [ "$mode" = dev ]; then
   # dev's resource_dir() is target/debug, which holds no bundle: point the engine
   # at the same tree the packaged app would carry.
   export RAGFLOW_SIDECAR="${RAGFLOW_SIDECAR:-$repo_root/bin/ragflow-desktop}"
   export RAGFLOW_DICT_PATH="${RAGFLOW_DICT_PATH:-$(cd "$repo_root/bin/resource" && pwd)}"
+  export RAGFLOW_HARNESS_RES="$here/src-tauri/binaries/harness-res"
   exec "${tauri[@]}" dev "${extra[@]+"${extra[@]}"}"
 fi
 
