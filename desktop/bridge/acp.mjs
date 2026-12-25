@@ -30,6 +30,26 @@ function reviewTool(tool) {
       path, ...(Number.isInteger(line) && line > 0 && { line }),
     }));
   }
+  if (name === 'read' || tool.kind === 'read') {
+    const locations = details.locations ?? [];
+    const target = filePath ?? locations[0]?.path;
+    if (name !== 'read' || tool.kind !== 'read' || !target || /\p{Cc}/u.test(target) ||
+        (tool.content != null && (!Array.isArray(tool.content) || tool.content.length)) ||
+        (tool.locations != null && !details.locations) || locations.length > 1 ||
+        (locations.length && locations[0].path !== target)) return details;
+    if (input != null && (!validInput ||
+        Object.keys(input).some(key => !['path', 'file_path', 'offset', 'limit'].includes(key)) ||
+        (input.path !== undefined && input.path !== target) ||
+        (input.file_path !== undefined && input.file_path !== target) ||
+        (input.offset !== undefined && (!Number.isSafeInteger(input.offset) || input.offset < 0)) ||
+        (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit < 1)))) return details;
+    if (!locations.length) details.locations = [{ path: target }];
+    if (input?.offset !== undefined || input?.limit !== undefined) {
+      details.scope = { offset: input.offset, limit: input.limit };
+    }
+    details.reviewIncomplete = false;
+    return details;
+  }
   if (Array.isArray(tool.content) && tool.content.length > 0 && tool.content.length <= 32 &&
       tool.content.every(item => item?.type === 'diff' && typeof item.path === 'string' && item.path.trim() &&
         (typeof item.oldText === 'string' || item.oldText === null) && typeof item.newText === 'string')) {
@@ -130,7 +150,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
       if (!('content' in fields)) delete merged.content;
       if (!('locations' in fields)) delete merged.locations;
     }
-    if (['completed', 'failed'].includes(merged.status)) {
+    if (['completed', 'failed', 'cancelled'].includes(merged.status)) {
       forgetTool(itemId);
       return;
     }
@@ -159,7 +179,7 @@ export function createAcpAdapter(session, sendLine, publish, provider = session.
     }
     const details = reviewTool(tool);
     if (details.command && !details.cwd) details.cwd = session.root;
-    if (!sameTurn || ['completed', 'failed'].includes(tool.status)) details.reviewIncomplete = true;
+    if (!active || !sameTurn || ['completed', 'failed', 'cancelled'].includes(tool.status)) details.reviewIncomplete = true;
     const nativeOptions = Array.isArray(params.options) && params.options.length <= 32 ? params.options : [];
     const optionIds = nativeOptions.map(item => item?.optionId);
     if (new Set(optionIds).size !== optionIds.length) details.reviewIncomplete = true;
